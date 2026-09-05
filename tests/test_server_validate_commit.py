@@ -154,6 +154,35 @@ def test_validate_plan_tool_returns_typed_report():
     assert "violations" in out and "ok" in out and "num_states" in out
 
 
+def test_validate_plan_tool_standing_baseline_suppresses_pre_existing_dark_protection():
+    """The tool-level thread-through for baseline="standing": a dark
+    protection leg that predates the plan must not fail it, and must show up
+    under pre_existing instead."""
+    app = build_app()
+    n = _seed(app)
+    mode = n.modes.list()[0].id
+    call_tool(app, "provision_lightpath",
+          lightpath={"id": "lp1", "oms_sequence": ["omsAB"], "mode_id": mode,
+                     "center_freq_hz": 193.4e12},
+          ip_link={"id": "ip1", "a_router": "rA", "z_router": "rB"})
+    call_tool(app, "provision_lightpath",
+          lightpath={"id": "lp2", "oms_sequence": ["omsAB"], "mode_id": mode,
+                     "center_freq_hz": 193.5e12},
+          ip_link={"id": "ip2", "a_router": "rA", "z_router": "rB"})
+    n.set_qot_state("lp1", QoTState(gsnr_db=20.0, osnr_db=30.0, margin_db=5.0))
+    n.set_qot_state("lp2", QoTState(gsnr_db=0.0, osnr_db=0.0, margin_db=float("-inf")))  # dark
+    n.add_service(Service(id="svc1", src_router="rA", dst_router="rB", demand_gbps=10.0,
+                          working_path=("ip1",), protection_path=("ip2",)))
+
+    absolute = call_tool(app, "validate_plan", plan={"ops": []})
+    assert absolute["ok"] is False
+
+    out = call_tool(app, "validate_plan", plan={"ops": []}, baseline="standing")
+    assert out["ok"] is True
+    assert out["pre_existing"]
+    assert any(v["type"] == "protection_not_viable" for v in out["pre_existing"])
+
+
 def test_commit_dry_run_tool_reports_diff_without_mutating():
     app = build_app()
     n = _seed(app)

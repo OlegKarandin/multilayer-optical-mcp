@@ -694,7 +694,7 @@ def build_app(*, model: NetworkModel | None = None,
     @app.tool()
     def validate_plan(
         plan: dict, basis: str = "physical", level: str = "link",
-        dropped_tolerance_gbps: float = 0.0,
+        dropped_tolerance_gbps: float = 0.0, baseline: str = "absolute",
     ) -> ValidationReportModel:
         """Replay a plan op-by-op on a clone and return a typed violation list,
         checked at EVERY intermediate state (not just endpoints). Violations:
@@ -704,12 +704,15 @@ def build_app(*, model: NetworkModel | None = None,
         invalid_plan for a malformed / bad-reference / duplicate-id plan — each
         with state_index and a `transient` flag for the make-before-break window.
         Read-only: ground truth is never mutated. NB: QoT is quasi-static; this
-        does not certify the switching instant (the EDFA transient is out of scope)."""
+        does not certify the switching instant (the EDFA transient is out of scope).
+        baseline="standing" reports findings already present before the plan
+        under pre_existing and does not fail on them."""
         try:
             parsed = plan_from_dict(plan)
             report = _validate_plan(
                 snapshots.current(), parsed, store=results,
-                basis=basis, level=level, dropped_tolerance_gbps=dropped_tolerance_gbps)
+                basis=basis, level=level, dropped_tolerance_gbps=dropped_tolerance_gbps,
+                baseline=baseline)
         except PlanError as exc:
             return {
                 "ok": False, "num_states": 0,
@@ -1030,13 +1033,15 @@ def build_app(*, model: NetworkModel | None = None,
     def commit_plan(
         plan: dict, dry_run: bool = True, confirm: bool = False,
         basis: str = "physical", level: str = "link",
-        dropped_tolerance_gbps: float = 0.0,
+        dropped_tolerance_gbps: float = 0.0, baseline: str = "absolute",
     ) -> CommitResultModel:
         """dry_run=True simulates on a clone and returns the would-be diff without
         touching state. A live commit (dry_run=False) validates first, requires
         confirm=True, then actuates; status is 'rejected' (violations),
         'requires_approval' (unconfirmed), 'committed', or
-        'committed_with_failures' (control-plane partial failure — call reconcile)."""
+        'committed_with_failures' (control-plane partial failure — call reconcile).
+        baseline="standing" reports findings already present before the plan
+        under pre_existing and does not fail on them."""
         try:
             parsed = plan_from_dict(plan)
         except PlanError as exc:
@@ -1053,7 +1058,7 @@ def build_app(*, model: NetworkModel | None = None,
         result = _commit_plan(
             snapshots, parsed, store_results=results,
             dry_run=dry_run, confirm=confirm, basis=basis, level=level,
-            dropped_tolerance_gbps=dropped_tolerance_gbps)
+            dropped_tolerance_gbps=dropped_tolerance_gbps, baseline=baseline)
         return commit_result_dict(result)
 
     @app.tool()
