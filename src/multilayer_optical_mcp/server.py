@@ -134,6 +134,15 @@ def _invalid_plan_report(exc: Exception) -> dict:
     }
 
 
+def _json_safe(value):
+    """Infinite and NaN floats, which JSON does not have, become strings."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    return _safe_float(value)
+
+
 def _risk_group_dict(rg) -> dict:
     return {"id": rg.id, "asset_ids": list(rg.asset_ids), "metadata": dict(rg.metadata)}
 
@@ -435,14 +444,14 @@ def build_app(*, model: NetworkModel | None = None,
             mode_id=mode_id,
             loading=_single_path_loading(loading_channels),
         )
-        return {
+        return _json_safe({
             "gsnr_db": state.gsnr_db,
             "osnr_db": state.osnr_db,
             "margin_db": state.margin_db,
             "mode_feasible": state.mode_feasible,
             "limiting_element_id": state.limiting_element_id,
             "result_id": rid,
-        }
+        })
 
     @app.tool()
     def recompute_qot_under_loading(loading_channels: list[dict]) -> dict:
@@ -481,10 +490,10 @@ def build_app(*, model: NetworkModel | None = None,
             bd = results.get(result_id)
         except KeyError:
             return {"error": "unknown or expired result_id", "result_id": result_id}
-        return {
+        return _json_safe({
             "limiting_element_id": bd.limiting_element_id,
             "snapshots": [asdict(s) for s in bd.snapshots],
-        }
+        })
 
     @app.tool()
     def get_topology(layer: str = "both") -> dict:
@@ -731,7 +740,7 @@ def build_app(*, model: NetworkModel | None = None,
         objective mode."""
         model = snapshots.current()
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
-        return placement_result_dict(_solve_rsa(model, qot, demands))
+        return _json_safe(placement_result_dict(_solve_rsa(model, qot, demands)))
 
     @app.tool()
     def solve_allocation(
@@ -819,7 +828,7 @@ def build_app(*, model: NetworkModel | None = None,
             oms_sequence=tuple(oms_sequence), direction=Direction(direction),
             mode_id=mode_id, loading=_single_path_loading(loading_channels),
         )
-        return sensitivity_result_dict(res)
+        return _json_safe(sensitivity_result_dict(res))
 
     @app.tool()
     def compute_restoration(service_id: str, avoid: dict | None = None) -> dict:
