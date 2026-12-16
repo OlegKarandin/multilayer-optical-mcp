@@ -11,7 +11,9 @@ have the same name as the function they call.
 from __future__ import annotations
 
 import argparse
+import threading
 from dataclasses import asdict, replace
+from functools import wraps
 
 from mcp.server import MCPServer
 
@@ -374,7 +376,19 @@ def build_app(*, model: NetworkModel | None = None,
     # covers everything that determines the result.
     harvest_cache = HarvestCache()
 
-    @app.tool()
+    # The SDK runs every call in its own thread, and all of them work on the same
+    # network: without the lock, a read could see a change half done.
+    lock = threading.Lock()
+
+    def tool(fn):
+        """Register `fn` as a tool that runs alone."""
+        @wraps(fn)
+        def run_alone(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return app.tool()(run_alone)
+
+    @tool
     def get_transceiver_modes() -> list[dict]:
         """Return all known transceiver modes with their bitrate and GSNR thresholds."""
         return [
@@ -388,12 +402,12 @@ def build_app(*, model: NetworkModel | None = None,
             for m in modes.list()
         ]
 
-    @app.tool()
+    @tool
     def snapshot_create() -> dict:
         """Create a snapshot of the current network state and return its id."""
         return {"id": snapshots.create()}
 
-    @app.tool()
+    @tool
     def snapshot_branch(parent_id: str) -> dict:
         """Branch from an existing snapshot for isolated what-if exploration.
 
@@ -407,7 +421,7 @@ def build_app(*, model: NetworkModel | None = None,
         except KeyError:
             return {"error": "unknown or expired parent_id", "parent_id": parent_id}
 
-    @app.tool()
+    @tool
     def snapshot_restore(snapshot_id: str) -> dict:
         """Restore the current model to a previously saved snapshot."""
         try:
@@ -416,7 +430,7 @@ def build_app(*, model: NetworkModel | None = None,
             return {"error": "unknown or expired snapshot_id", "snapshot_id": snapshot_id}
         return {"restored": snapshot_id}
 
-    @app.tool()
+    @tool
     def snapshot_diff(a_id: str, b_id: str) -> dict:
         """Return a structured delta between two snapshots."""
         try:
@@ -424,7 +438,7 @@ def build_app(*, model: NetworkModel | None = None,
         except KeyError as exc:
             return {"error": "unknown or expired snapshot id", "id": str(exc)}
 
-    @app.tool()
+    @tool
     def compute_qot(
         oms_sequence: list[str],
         direction: str,
@@ -453,7 +467,7 @@ def build_app(*, model: NetworkModel | None = None,
             "result_id": rid,
         })
 
-    @app.tool()
+    @tool
     def recompute_qot_under_loading(loading_channels: list[dict]) -> dict:
         """Recompute gated QoT for every lightpath in the current model under the given loading.
 
@@ -483,7 +497,7 @@ def build_app(*, model: NetworkModel | None = None,
         result["_broadcast_to_all_lightpaths_hz"] = list(broadcast_hz)
         return result
 
-    @app.tool()
+    @tool
     def get_qot_breakdown(result_id: str) -> dict:
         """Retrieve the per-element QoT breakdown for a previous compute_qot call."""
         try:
@@ -495,51 +509,51 @@ def build_app(*, model: NetworkModel | None = None,
             "snapshots": [asdict(s) for s in bd.snapshots],
         })
 
-    @app.tool()
+    @tool
     def get_topology(layer: str = "both") -> dict:
         """Return network topology. layer ∈ {'optical', 'ip', 'both'}."""
         return topology_dict(snapshots.current(), layer=layer)
 
-    @app.tool()
+    @tool
     def get_lightpaths() -> list[dict]:
         """Return all lightpaths with mode, OMS path, and QoT if available."""
         return lightpaths_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_services() -> dict:
         """Return all services with working/protection paths and grooming map."""
         return services_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_traffic_matrix() -> dict:
         """Return the IP demand matrix aggregated across services."""
         return traffic_matrix_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_ip_topology() -> dict:
         """Routers and IP links; each link annotated with its underlying
         lightpath, derived (margin-gated) capacity, and current offered load."""
         return ip_topology_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_grooming_map() -> dict:
         """Coupling #3: which demands ride which lightpaths, both directions
         (by_service and by_lightpath)."""
         return grooming_map_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_affected_services(asset_id: str) -> dict:
         """Reverse lookup: services whose working or protection path crosses
         asset_id (IP link, lightpath, OMS, or fiber/amp/roadm uid)."""
         return affected_services_dict(snapshots.current(), asset_id)
 
-    @app.tool()
+    @tool
     def simulate_ip_routing() -> dict:
         """Read-only: account pinned working_path demand onto IP links and
         report {utilizations, congestion, dropped}. Routes nothing."""
         return ip_routing_result_dict(_simulate_ip_routing(snapshots.current()))
 
-    @app.tool()
+    @tool
     def reroute_service(service_id: str, ip_path: list[str], which: str = "working") -> dict:
         """Move a service's working_path (default) or protection_path onto a
         different IP-link sequence. `which` selects the leg: "working" or
@@ -575,17 +589,17 @@ def build_app(*, model: NetworkModel | None = None,
                     + _lost_disjointness_warnings(model, svc))
         return {"service_id": svc.id, key: list(getattr(svc, key)), "warnings": warnings}
 
-    @app.tool()
+    @tool
     def list_srlgs() -> list[dict]:
         """Return all static, design-time shared risk link groups."""
         return srlgs_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_srlg_members(srlg_id: str) -> list[str]:
         """Return the asset ids belonging to an SRLG."""
         return list(snapshots.current().get_srlg_members(srlg_id))
 
-    @app.tool()
+    @tool
     def define_risk_group(
         rg_id: str, asset_ids: list[str], metadata: dict | None = None,
     ) -> dict:
@@ -596,17 +610,17 @@ def build_app(*, model: NetworkModel | None = None,
         )
         return _risk_group_dict(rg)
 
-    @app.tool()
+    @tool
     def list_risk_groups() -> list[dict]:
         """Return all runtime risk groups with their asset lists and metadata."""
         return risk_groups_dict(snapshots.current())
 
-    @app.tool()
+    @tool
     def get_risk_group(rg_id: str) -> dict:
         """Return a single risk group by id."""
         return _risk_group_dict(snapshots.current().get_risk_group(rg_id))
 
-    @app.tool()
+    @tool
     def get_exposure(service_id: str, risk_group_id: str) -> dict:
         """Intersect a service's working and protection asset footprints with a risk group.
         both_intersect=True signals the design-time-disjoint-but-now-correlated case."""
@@ -621,7 +635,7 @@ def build_app(*, model: NetworkModel | None = None,
             "protection_intersection": list(res.protection_intersection),
         }
 
-    @app.tool()
+    @tool
     def compute_paths(
         src: str, dst: str, k: int = 3, constraints: dict | None = None,
     ) -> dict:
@@ -636,7 +650,7 @@ def build_app(*, model: NetworkModel | None = None,
         res = _compute_paths(snapshots.current(), src, dst, k, constraints)
         return routing_result_dict(res)
 
-    @app.tool()
+    @tool
     def check_disjointness(
         path_a: list[str], path_b: list[str],
         basis: str = "physical", level: str = "link",
@@ -672,7 +686,7 @@ def build_app(*, model: NetworkModel | None = None,
                                    endpoints_a=ea, endpoints_b=eb)
         return disjointness_result_dict(res)
 
-    @app.tool()
+    @tool
     def compute_disjoint_paths(
         src: str, dst: str,
         basis: str = "physical", level: str = "link",
@@ -718,7 +732,7 @@ def build_app(*, model: NetworkModel | None = None,
             constraints=constraints)
         return disjointness_result_dict(res)
 
-    @app.tool()
+    @tool
     def check_spectrum_feasibility(path: list[str], center_freq_hz: float) -> dict:
         """Is the channel at center_freq_hz free on every OMS along the path?
         Returns typed per-OMS clashes when not. slot_width is the fixed grid
@@ -728,7 +742,7 @@ def build_app(*, model: NetworkModel | None = None,
         res = _check_spectrum_feasibility(snapshots.current(), tuple(path), slot, grid=grid)
         return feasibility_result_dict(res)
 
-    @app.tool()
+    @tool
     def solve_rsa(demands: list[dict]) -> dict:
         """Route + spectrum-assign optical demands. Each demand:
         {id, src, dst, protected?, required_gbps?, constraints?}. Mode falls out
@@ -742,7 +756,7 @@ def build_app(*, model: NetworkModel | None = None,
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
         return _json_safe(placement_result_dict(_solve_rsa(model, qot, demands)))
 
-    @app.tool()
+    @tool
     def solve_allocation(
         demands: list[dict], spare_inventory: dict, weights: dict | None = None,
     ) -> dict:
@@ -768,7 +782,7 @@ def build_app(*, model: NetworkModel | None = None,
         return allocation_result_dict(
             _solve_allocation(model, qot, demands, spare_inventory, weights=weights))
 
-    @app.tool()
+    @tool
     def whatif_margin_threshold_sweep(threshold_db: float) -> dict:
         """Physics-free screening: lightpaths whose current margin is within
         threshold_db of zero (margin_db <= threshold_db), sorted ascending.
@@ -776,7 +790,7 @@ def build_app(*, model: NetworkModel | None = None,
         rows = _margin_threshold_sweep(snapshots.current(), threshold_db)
         return margin_sweep_dict(rows)
 
-    @app.tool()
+    @tool
     def whatif_max_feasible_mode() -> list[dict]:
         """Advisory read: per-lightpath current mode vs. the highest mode its
         recorded GSNR could carry, with direction (headroom/downshift/match/
@@ -785,7 +799,7 @@ def build_app(*, model: NetworkModel | None = None,
         rows = _max_feasible_mode_view(snapshots.current())
         return max_feasible_mode_dict(rows)
 
-    @app.tool()
+    @tool
     def inject_degradation(
         asset_id: str,
         nf_delta: float = 0.0,
@@ -800,14 +814,14 @@ def build_app(*, model: NetworkModel | None = None,
             nf_delta=nf_delta, loss_delta=loss_delta, threshold_db=threshold_db)
         return degradation_report_dict(report)
 
-    @app.tool()
+    @tool
     def inject_failure(asset_ids: list[str]) -> dict:
         """Branch what-if: mark assets failed; every lightpath crossing a failed
         asset goes down (capacity 0). Operate on a branch — mutates state."""
         report = _inject_failure(snapshots.current(), tuple(asset_ids))
         return failure_report_dict(report)
 
-    @app.tool()
+    @tool
     def whatif_sensitivity(
         state_a: str, state_b: str, oms_sequence: list[str], direction: str,
         mode_id: str, loading_channels: list[dict],
@@ -830,7 +844,7 @@ def build_app(*, model: NetworkModel | None = None,
         )
         return _json_safe(sensitivity_result_dict(res))
 
-    @app.tool()
+    @tool
     def compute_restoration(service_id: str, avoid: dict | None = None) -> dict:
         """Enumerate recovery candidates for a service over survivors. `avoid` is
         {assets?: [...], srlgs?: [...], risk_groups?: [...]} (typically a
@@ -848,7 +862,7 @@ def build_app(*, model: NetworkModel | None = None,
         res = _compute_restoration(model, qot, service_id, avoid=avoid)
         return restoration_result_dict(res)
 
-    @app.tool()
+    @tool
     def validate_plan(
         plan: dict, basis: str = "physical", level: str = "link",
         dropped_tolerance_gbps: float = 0.0, baseline: str = "absolute",
@@ -873,7 +887,7 @@ def build_app(*, model: NetworkModel | None = None,
             return _invalid_plan_report(exc)
         return validation_report_dict(report)
 
-    @app.tool()
+    @tool
     def provision_lightpath(lightpath: dict, ip_link: dict | None = None) -> dict:
         """Light a new lightpath; optionally bind+bring-up an IP link on it.
         Rejects a genuine spectrum clash (same frequency already occupied on
@@ -911,7 +925,7 @@ def build_app(*, model: NetworkModel | None = None,
                 "ip_link_id": op.ip_link.id if op.ip_link else None,
                 **_recompute_and_report_qot(model, results, op.lightpath.id)}
 
-    @app.tool()
+    @tool
     def teardown_lightpath(lightpath_id: str) -> dict:
         """Tear down a lightpath and bring down every IP link bound to it.
         Reports `affected_services` -- the blast radius, computed BEFORE the
@@ -951,7 +965,7 @@ def build_app(*, model: NetworkModel | None = None,
         _recompute_if_possible(model, results)  # the neighbours lost an interferer
         return {"torn_down": lightpath_id, "affected_services": affected_services}
 
-    @app.tool()
+    @tool
     def set_modulation_format(lightpath_id: str, mode_id: str) -> dict:
         """Change a lightpath's transceiver mode; the bound IP link's capacity
         propagates automatically (capacity = f(mode), margin-gated). Gated for
@@ -979,7 +993,7 @@ def build_app(*, model: NetworkModel | None = None,
         return {"lightpath_id": lightpath_id, "mode_id": mode_id,
                 **_recompute_and_report_qot(model, results, lightpath_id)}
 
-    @app.tool()
+    @tool
     def commit_plan(
         plan: dict, dry_run: bool = True, confirm: bool = False,
         basis: str = "physical", level: str = "link",
@@ -1005,7 +1019,7 @@ def build_app(*, model: NetworkModel | None = None,
             dropped_tolerance_gbps=dropped_tolerance_gbps, baseline=baseline)
         return commit_result_dict(result)
 
-    @app.tool()
+    @tool
     def route_service(service_id: str, protected: bool = False,
                       basis: str = "physical", level: str = "link",
                       best_effort: bool = False, avoid: dict | None = None,
@@ -1023,7 +1037,7 @@ def build_app(*, model: NetworkModel | None = None,
                              level=level, best_effort=best_effort, avoid=avoid, weights=weights)
         return route_service_result_dict(res)
 
-    @app.tool()
+    @tool
     def evaluate_objective(state: str | None = None, weights: dict | None = None) -> dict:
         """7-term cost vector + weighted scalar for a state (snapshot id; defaults to
         current). Terms are costs except total_margin (a benefit, subtracted).
@@ -1035,7 +1049,7 @@ def build_app(*, model: NetworkModel | None = None,
             return {"error": "unknown or expired state id", "state": state}
         return objective_result_dict(_evaluate_objective(model, weights))
 
-    @app.tool()
+    @tool
     def reconcile(intended_snapshot_id: str) -> dict:
         """After a live commit, diff actual network state against the intended
         end-state recorded at commit time. Returns typed drift[] (the ops the

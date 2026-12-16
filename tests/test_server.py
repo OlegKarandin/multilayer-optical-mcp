@@ -1,6 +1,11 @@
 """The tool list, the transceiver modes and the snapshot tools."""
-import pytest
+import asyncio
+import time
 
+import pytest
+from mcp.client import Client
+
+from multilayer_optical_mcp import server
 from multilayer_optical_mcp.server import build_app
 from multilayer_optical_network.model.modes import default_modes
 from tests.conftest import call_tool
@@ -24,6 +29,32 @@ TOOL_NAMES = {
 
 def test_the_tool_names_are_the_published_ones():
     assert set(build_app()._tool_manager._tools) == TOOL_NAMES
+
+
+def test_tool_calls_run_one_at_a_time(monkeypatch):
+    """The SDK runs each call in its own thread, all on one network. A read during
+    a change would see it half done."""
+    running, most = 0, 0
+
+    def slow_read(model):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        time.sleep(0.05)
+        running -= 1
+        return {}
+
+    monkeypatch.setattr(server, "services_dict", slow_read)
+    monkeypatch.setattr(server, "traffic_matrix_dict", slow_read)
+
+    async def call_four():
+        async with Client(build_app()) as client:
+            return await asyncio.gather(*(
+                client.call_tool(tool, {})
+                for tool in ("get_services", "get_traffic_matrix") * 2))
+
+    assert not any(result.is_error for result in asyncio.run(call_four()))
+    assert most == 1
 
 
 def test_get_transceiver_modes_reports_every_mode():
