@@ -122,6 +122,6 @@ operating state built offline by the simulator's
   `pyproject.toml`. The tag must exist on GitHub before the pin moves, or CI's
   install fails. Bump the pin in its own commit.
 - **Lint:** `ruff==0.15.15`, pinned in `pyproject.toml` and CI.
-- **`master` is protected:** pull request, one review, linear history, signed
-  commits, also for admins. The owner cannot review their own pull request, so each
+- **`master` is protected:** pull request, one review, linear history, also for
+  admins. The owner cannot review their own pull request, so each
   merge needs the owner's OK for a temporary bypass: ask every time.
