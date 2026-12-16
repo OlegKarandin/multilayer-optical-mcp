@@ -151,6 +151,15 @@ def _risk_group_dict(rg) -> dict:
     return {"id": rg.id, "asset_ids": list(rg.asset_ids), "metadata": dict(rg.metadata)}
 
 
+def _unknown_asset_ids(model: NetworkModel, asset_ids: list[str]) -> list[str]:
+    """The names that neither exposure nor disjointness can match to an asset."""
+    known = {link.id for link in model.list_ip_links()}
+    known.update(lp.id for lp in model.list_lightpaths())
+    for oms in model.list_oms():
+        known.update((oms.id, *oms.elements))  # fibers, amplifiers and ROADMs
+    return [a for a in asset_ids if a not in known and not model.has_roadm(a)]
+
+
 # ---------------------------- checks and reports for the single-change tools
 # (provision_lightpath, teardown_lightpath, set_modulation_format, reroute_service)
 
@@ -641,12 +650,19 @@ def build_app(*, model: NetworkModel | None = None,
     def define_risk_group(
         rg_id: str, asset_ids: list[str], metadata: dict | None = None,
     ) -> dict:
-        """Define a runtime risk group as an abstract asset partition.
-        asset_ids are not validated against the model."""
-        rg = snapshots.current().define_risk_group(
+        """Define a named group of assets that may fail together, for get_exposure,
+        check_disjointness and `avoid`. Raises if rg_id is already taken.
+
+        asset_ids: ids of fibers, amplifiers, ROADMs, OMS, lightpaths or IP links.
+        Names the network does not know now are accepted too, and listed in
+        `unknown_asset_ids` (always present, empty if there are none): check it for
+        typos. A bare site name is listed as well: `avoid` matches it, but
+        get_exposure and check_disjointness do not. Use the site's ROADM id."""
+        model = snapshots.current()
+        rg = model.define_risk_group(
             rg_id=rg_id, asset_ids=tuple(asset_ids), metadata=metadata or {},
         )
-        return _risk_group_dict(rg)
+        return {**_risk_group_dict(rg), "unknown_asset_ids": _unknown_asset_ids(model, asset_ids)}
 
     @tool
     def list_risk_groups() -> list[dict]:
