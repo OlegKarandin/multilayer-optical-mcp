@@ -8,40 +8,33 @@ standard by which a language model calls outside programs, here 43 tools. Each t
 returns its answer as structured data. The server is the middle of a chain of three repositories:
 ```
 agentic-optical-reoptimization   LLM agent + benchmark (local folder: storm-reoptimizer)
-            | calls tools of
+            | calls tools of (pinned to commit 4a53150, on simulator v0.2.3)
 multilayer-optical-mcp           THIS repo (local folder: multilayer-optical-mcp-server)
-            | installs, by git tag (now v0.2.3)
+            | installs, by git tag (now v0.3.0)
 multilayer-optical-network       simulator (local folder: multilayer-optical-mcp, the old name)
 ```
 
 ## Now
-- `master` holds the cleanup of 2026-12-16: shorter code and tests, these notes, and fixes for the server bugs found
-  that day. It uses simulator v0.2.3.
-- The client runs the copy installed in the conda env, so nothing here reaches it before a reinstall.
+- Branch `simulator-0.3.0`, not merged: the server on simulator v0.3.0. Load and overload warnings are per direction, a
+  channel counts as taken on the return lines too, and the check of single changes uses the simulator's own comparison
+  with older damage. Tool descriptions follow the new behaviour.
+- `master` is still on v0.2.3.
 
 ## Next
-1. Reinstall the server in the conda env when work on the client resumes (the user chose to wait, 2026-12-16). On the
-   client's episodes the free baselines gave the same scores with the old and the new server (measured 2026-12-16).
-2. When work on the client resumes: every tool returns an error record for an unknown name; some raise today.
-3. Not now (decided 2026-12-16): move to a newer simulator. The server then needs, from the simulator's notes:
-   - load per direction: `offered_load_per_link` and `reserved_capacity_per_link` are gone, replaced by
-     `offered_load_per_direction` and `reserved_per_direction` (the server cannot start until this is done);
-   - its own wavelength check, `_occupied_slot_error`, to count the return lines too (`two_way_lines`);
-     `_off_grid_error` can use the simulator's `channel_of`;
-   - `test_inject_failure_tool_unknown_asset_does_not_down_lightpath` to expect an error. With the two old
-     functions stood in for, the other 95 tests pass (measured there);
-   - tool descriptions checked again: "link" disjointness, reverse fibres and unknown names change meaning.
+1. When the tag v0.3.0 is on GitHub: create the conda env `multilayer-optical-mcp-server`, install, run all tests.
+2. Push, but only after the storm benchmark's pin is on GitHub: its tests install this repository.
+3. Error records for an unknown name instead of raising; planned for when work on the client resumes.
 4. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
 
 ## Waiting for the user
-Nothing.
+1. Error records for unknown names now? The reason to wait was that the client would see the change; it is pinned now.
 
 ## How to run and check
-- Tests: `conda run -n multilayer-optical-mcp python -m pytest tests/`: 101 passed, 1 skipped, 20 s (measured
-  2026-12-16). They test this checkout, not the installed copy.
-- The skipped one builds a network with real GNPy: set `OPTICAL_NET_RUN_GNPY_E2E=1`; passes in 36 s
-  (measured 2026-12-16). GitHub never runs it, so run it after every change of simulator version.
-- Lint: `conda run -n multilayer-optical-mcp python -m ruff check .` (clean, 2026-12-16).
+- Tests: `conda run -n multilayer-optical-mcp-server python -m pytest tests/`: 111 passed, 1 skipped, 20 s (measured
+  2026-12-16 against the simulator's checkout, before its release). They test this checkout.
+- The skipped one builds a network with real GNPy: set `OPTICAL_NET_RUN_GNPY_E2E=1` (passed 2026-12-16). GitHub never
+  runs it, so run it after every change of simulator version.
+- Lint: `conda run -n multilayer-optical-mcp-server python -m ruff check .` (clean, 2026-12-16).
 
 ## Where things are
 | What | Where |
