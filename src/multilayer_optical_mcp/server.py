@@ -424,9 +424,9 @@ def build_app(*, model: NetworkModel | None = None,
         for same-frequency reroutes).
         """
         loading = _network_loading(loading_channels)
-        out = _recompute_qot_under_loading(
-            model=snapshots.current(), store=results, loading=loading)
-        broadcast_hz = _unattributed_channel_freqs_hz(snapshots.current(), loading)
+        model = snapshots.current().clone()  # the simulator writes its answer on the model
+        out = _recompute_qot_under_loading(model=model, store=results, loading=loading)
+        broadcast_hz = _unattributed_channel_freqs_hz(model, loading)
         result = {
             lp: {
                 "gsnr_db": _safe_float(s.gsnr_db),

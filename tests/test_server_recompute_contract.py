@@ -24,6 +24,18 @@ def test_an_unprovisioned_channel_degrades_the_existing_lightpath():
     assert after["_broadcast_to_all_lightpaths_hz"] == [193.2e12, 193.5e12]
 
 
+def test_the_answer_is_not_saved(lit_triangle_app):
+    """It is a what-if question: a network read before and after it is the same."""
+    reads = ("get_lightpaths", "get_ip_topology", "simulate_ip_routing")
+    before = [call_tool(lit_triangle_app, tool) for tool in reads]
+    out = call_tool(lit_triangle_app, "recompute_qot_under_loading",
+                    loading_channels=[channel(191.4e12 + i * 100e9) for i in range(40)])
+    assert out["lpAB"]["gsnr_db"] < before[0][0]["qot"]["gsnr_db"] - 1e-3
+    assert [call_tool(lit_triangle_app, tool) for tool in reads] == before
+    breakdown = call_tool(lit_triangle_app, "get_qot_breakdown", result_id=out["lpAB"]["result_id"])
+    assert breakdown["limiting_element_id"] == out["lpAB"]["limiting_element_id"]
+
+
 def test_a_reroute_on_the_same_frequency_is_not_seen():
     """A known limitation, pinned so that a change to it is noticed. lp1 holds F
     on route 1. A second channel at F, meant for route 2, cannot be told apart
