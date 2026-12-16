@@ -21,16 +21,16 @@ multilayer-optical-network       simulator (local folder: multilayer-optical-mcp
 - `master` is still on v0.2.3.
 
 ## Next
-1. When the tag v0.3.0 is on GitHub: create the conda env `multilayer-optical-mcp-server`, install, run all tests.
-2. Push, but only after the storm benchmark's pin is on GitHub: its tests install this repository.
+1. Push the storm benchmark's pin (its branch `pin-tool-server`): until then its GitHub tests install the newest server.
+2. Then merge and push this branch, and reinstall the server from `master` in its conda env.
 3. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
 
 ## Waiting for the user
-Nothing.
+1. Merge and push, in the order above? Recommended.
 
 ## How to run and check
 - Tests: `conda run -n multilayer-optical-mcp-server python -m pytest tests/`: 148 passed, 1 skipped, 25 s (measured
-  2026-12-16 against the simulator's checkout, before its release). They test this checkout.
+  2026-12-16 with the released simulator v0.3.0). They test this checkout.
 - The skipped one builds a network with real GNPy: set `OPTICAL_NET_RUN_GNPY_E2E=1` (passed 2026-12-16). GitHub never
   runs it, so run it after every change of simulator version.
 - Lint: `conda run -n multilayer-optical-mcp-server python -m ruff check .` (clean, 2026-12-16).
