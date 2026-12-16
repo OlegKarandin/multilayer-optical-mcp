@@ -31,6 +31,18 @@ def test_the_tool_names_are_the_published_ones():
     assert set(build_app()._tool_manager._tools) == TOOL_NAMES
 
 
+def test_the_descriptions_are_enough_to_call_the_tools():
+    """Clients see only these texts: they give the plan format, which the schema
+    does not, and point at no file a client cannot open."""
+    tools = build_app()._tool_manager._tools
+    for word in ("ops", "provision_lightpath", "teardown_lightpath", "set_modulation_format",
+                 "reroute_service", "oms_sequence", "mode_id", "center_freq_hz",
+                 "a_router", "z_router", "lightpath_id", "service_id", "ip_path", "which"):
+        assert f'"{word}"' in tools["validate_plan"].description
+    for tool in tools.values():
+        assert ".md" not in tool.description and ".py" not in tool.description
+
+
 def test_tool_calls_run_one_at_a_time(monkeypatch):
     """The SDK runs each call in its own thread, all on one network. A read during
     a change would see it half done."""

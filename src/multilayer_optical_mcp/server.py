@@ -430,13 +430,14 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def snapshot_branch(parent_id: str) -> dict:
-        """Branch from an existing snapshot for isolated what-if exploration.
+        """Go back to the snapshot `parent_id` and work on from there.
 
-        The returned id names the branch POINT: a frozen, immutable snapshot of
-        the parent state at this instant. It is not a live handle — `current()`
-        switches onto a fresh working copy, but mutating that copy does not
-        change what this id refers to. To capture the branch's state after
-        mutating it, call snapshot_create() again to get a new id."""
+        This REPLACES the current network with a copy of that snapshot. Changes made
+        since, committed ones too, are lost unless snapshot_create saved them. To
+        explore from where you are now, call snapshot_create and branch from its id.
+
+        Returns the same id. It keeps naming the snapshot, which later changes do not
+        touch. To name the state after your changes, call snapshot_create again."""
         try:
             return {"id": snapshots.branch(parent_id)}
         except KeyError:
@@ -444,7 +445,8 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def snapshot_restore(snapshot_id: str) -> dict:
-        """Restore the current model to a previously saved snapshot."""
+        """Replace the current network with a copy of a snapshot. Changes made since
+        that were not saved with snapshot_create are lost."""
         try:
             snapshots.restore(snapshot_id)
         except KeyError:
@@ -498,16 +500,20 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def recompute_qot_under_loading(loading_channels: list[dict]) -> dict:
-        """Recompute gated QoT for every lightpath in the current model under the given loading.
+        """What-if question: the signal quality (QoT) of every lightpath if the given
+        channels were lit. Nothing is saved: the network keeps its stored QoT.
 
-        loading_channels: list of {center_freq_hz, slot_width_hz, power_dbm, mode_id}.
-        Returns a dict keyed by lightpath id, plus a "_broadcast_to_all_lightpaths_hz"
-        key listing any frequencies in loading_channels not explained by an already-
-        committed lightpath: those are broadcast as an interferer to every lightpath
-        in the model (no OMS to scope them to — see recompute_qot_under_loading's
-        docstring in gnpy_adapter/adapter.py for why, and its documented limitation
-        for same-frequency reroutes).
-        """
+        loading_channels: every channel to assume lit, not only the added ones, as a
+        list of {center_freq_hz, slot_width_hz, mode_id, power_dbm (optional)}. Only
+        the frequency counts here: width, mode and power are ignored.
+
+        Returns a dict keyed by lightpath id; each value is the worse of the two
+        directions, with a `result_id` for get_qot_breakdown. A channel carries no
+        path. One at the frequency of an existing lightpath is taken to be that
+        lightpath, so this tool cannot show the effect of reusing the frequency on
+        another path (use compute_qot on that path). Any other channel is assumed
+        to disturb every lightpath; those frequencies are listed under
+        "_broadcast_to_all_lightpaths_hz"."""
         loading = _network_loading(loading_channels)
         model = snapshots.current().clone()  # the simulator writes its answer on the model
         out = _recompute_qot_under_loading(model=model, store=results, loading=loading)
@@ -528,7 +534,10 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def get_qot_breakdown(result_id: str) -> dict:
-        """Retrieve the per-element QoT breakdown for a previous compute_qot call."""
+        """Signal quality after each element of the path, for a `result_id` from
+        compute_qot or recompute_qot_under_loading. Values that are not finite, such as
+        the GSNR before any noise, are the strings "Infinity", "-Infinity" and "NaN".
+        Results are kept for 10 minutes, the last 512 of them."""
         try:
             bd = results.get(result_id)
         except KeyError:
@@ -560,8 +569,10 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def get_ip_topology() -> dict:
-        """Routers and IP links; each link annotated with its underlying
-        lightpath, derived (margin-gated) capacity, and current offered load."""
+        """Routers and IP links. Each link has its lightpath, its capacity (from the
+        lightpath's mode; 0 when the margin is negative, null when not computed yet)
+        and `load_gbps`: the demand of the services whose working path uses it. That
+        load ignores failures; simulate_ip_routing gives the load after failover."""
         return ip_topology_dict(snapshots.current())
 
     @tool
@@ -578,32 +589,30 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def simulate_ip_routing() -> dict:
-        """Read-only: account pinned working_path demand onto IP links and
-        report {utilizations, congestion, dropped}. Routes nothing."""
+        """Read-only: put each service's demand on the path it uses now and report the
+        load. A service whose working path is down rides its protection path; no new
+        route is computed.
+
+        Returns `utilizations` (per IP link), `congestion` (links over capacity),
+        `restored` (services riding their protection path) and `dropped` (services
+        with no usable path, links that are down, and `overflow_gbps`, the excess on
+        congested links). get_ip_topology's `load_gbps` ignores failures instead."""
         return ip_routing_result_dict(_simulate_ip_routing(snapshots.current()))
 
     @tool
     def reroute_service(service_id: str, ip_path: list[str], which: str = "working") -> dict:
-        """Move a service's working_path (default) or protection_path onto a
-        different IP-link sequence. `which` selects the leg: "working" or
-        "protection". Validates contiguity src->dst; raises on an invalid path
-        or an unrecognized `which`.
+        """Move a service onto a different sequence of IP links. `which` is the path to
+        move: "working" (default) or "protection". Raises if the links do not connect
+        the service's two routers or `which` is something else. Changes the current
+        network, also when there are warnings.
 
-        Non-blocking `warnings` (always present, possibly empty), checked
-        AFTER the reroute is applied, leg-aware on the overload check:
-        for which="working", a plain IP-overload note for any new-path link
-        whose working-only offered load now exceeds its derived capacity (or
-        whose capacity is unknown -- no QoT recorded yet); for
-        which="protection", the check instead compares offered working load
-        PLUS the summed protection reservation (offered_load_per_link +
-        reserved_capacity_per_link, gated on a genuine reservation > 0) against
-        capacity -- offered_load_per_link alone never counts protection-path
-        demand, so a plain-overload check would be structurally blind to the
-        reservation this reroute itself places. And, only once the service has
-        BOTH a non-empty working_path and protection_path, a disjointness
-        re-check (basis=physical, level=link) against the service's true
-        optical endpoints -- CLAUDE.md's scenario-1 catch, surfaced
-        automatically instead of only on a separate audit call."""
+        `warnings` (possibly empty) are about the state after the move:
+        - which="working": a link of the new path now carries more than its capacity,
+          or its capacity is unknown. Only working traffic is counted.
+        - which="protection": the same, counting working traffic plus all capacity
+          reserved for protection on the link.
+        - the working and protection paths are no longer physically disjoint, so one
+          failure can take down both."""
         model = snapshots.current()
         if which == "working":
             model.set_service_working_path(service_id, tuple(ip_path))
@@ -668,11 +677,12 @@ def build_app(*, model: NetworkModel | None = None,
     def compute_paths(
         src: str, dst: str, k: int = 3, constraints: dict | None = None,
     ) -> dict:
-        """k-shortest OMS routes from src to dst over the optical layer.
-        Returns a typed status; no route yields status 'no_solution'. Assets
-        marked failed (inject_failure) are automatically excluded from the
-        search graph, on top of any explicit `constraints["avoid"]` — a route
-        this tool would have returned before the failure may no longer appear."""
+        """The k shortest OMS routes from site src to site dst over the optical layer.
+        An OMS is the line between two neighbouring ROADMs. Returns a `status` and
+        `paths`; no route gives status 'no_solution', and k < 1 gives {"error": ...}.
+
+        constraints: {"avoid": {"assets": [...], "srlgs": [...], "risk_groups": [...]}},
+        every key optional. Assets marked failed by inject_failure are always avoided."""
         if k < 1:
             # The solver would answer "no_solution", which means no route exists.
             return {"error": "k must be >= 1", "k": k}
@@ -763,9 +773,9 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def check_spectrum_feasibility(path: list[str], center_freq_hz: float) -> dict:
-        """Is the channel at center_freq_hz free on every OMS along the path?
-        Returns typed per-OMS clashes when not. slot_width is the fixed grid
-        spacing (100 GHz)."""
+        """Is the channel at center_freq_hz free on every OMS along the path? Returns
+        `feasible` and the `clashes` per OMS. A frequency that is not a channel of the
+        grid (100 GHz apart, 191.4 to 196.1 THz) gives {"error": "off_grid_frequency"}."""
         grid = SpectrumGrid.default()
         error = _off_grid_error(grid, center_freq_hz)
         if error is not None:
@@ -780,9 +790,9 @@ def build_app(*, model: NetworkModel | None = None,
         {id, src, dst, protected?, required_gbps?, constraints?}. Mode falls out
         of the GNPy GSNR on the chosen route (highest feasible bitrate).
 
-        A demand's own `constraints` (e.g. `avoid`) are honored for both
-        unprotected placement and the working+protection pair of a protected
-        demand. Routing is always shortest-path; there is no separate
+        A demand's own `constraints` ({"avoid": {...}} as in compute_paths) are
+        honored for both unprotected placement and the working+protection pair of
+        a protected demand. Routing is always shortest-path; there is no separate
         objective mode."""
         model = snapshots.current()
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
@@ -838,9 +848,15 @@ def build_app(*, model: NetworkModel | None = None,
         loss_delta: float = 0.0,
         threshold_db: float = 0.0,
     ) -> dict:
-        """Branch what-if: add nf_delta dB NF to an amplifier and/or loss_delta dB
-        loss to a fiber, recompute QoT under current loading, and return typed
-        threshold crossings. Operate on a branch (snapshot_branch) — mutates state."""
+        """What-if: make one asset worse, recompute signal quality, and return the
+        margin of every lightpath before and after. `crossings` are the lightpaths that
+        stopped working; `within_threshold` marks a margin of at most threshold_db.
+
+        asset_id is ONE amplifier, with nf_delta (dB added to its noise figure), or ONE
+        fiber, with loss_delta (dB added to its loss). Never give both deltas: the call
+        fails and can leave one of them applied.
+
+        Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         report = _inject_degradation(
             snapshots.current(), store=results, asset_id=asset_id,
             nf_delta=nf_delta, loss_delta=loss_delta, threshold_db=threshold_db)
@@ -848,8 +864,10 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def inject_failure(asset_ids: list[str]) -> dict:
-        """Branch what-if: mark assets failed; every lightpath crossing a failed
-        asset goes down (capacity 0). Operate on a branch — mutates state."""
+        """What-if: mark assets as failed. Every lightpath that crosses one goes down
+        (capacity 0).
+
+        Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         report = _inject_failure(snapshots.current(), tuple(asset_ids))
         return failure_report_dict(report)
 
@@ -858,12 +876,15 @@ def build_app(*, model: NetworkModel | None = None,
         state_a: str, state_b: str, oms_sequence: list[str], direction: str,
         mode_id: str, loading_channels: list[dict],
     ) -> dict:
-        """Diff per-element QoT contribution between two branches (e.g. a nominal
+        """Diff per-element QoT contribution between two snapshots (e.g. a nominal
         baseline vs. one with inject_degradation applied) for the same
         path/direction/mode/loading. Isolates which asset's OWN contribution
         changed — not the cumulative GSNR-after figure, which shifts at every
-        element downstream of the real cause too. Read-only; mutates neither
-        branch. rows sorted by |gsnr_contribution_delta_db| descending."""
+        element downstream of the real cause too. Read-only. rows sorted by
+        |gsnr_contribution_delta_db| descending.
+
+        state_a, state_b: snapshot ids. The answer is for the first channel in
+        loading_channels whose mode is mode_id (fields as in compute_qot)."""
         try:
             model_a = snapshots.get(state_a)
             model_b = snapshots.get(state_b)
@@ -899,17 +920,29 @@ def build_app(*, model: NetworkModel | None = None,
         plan: dict, basis: str = "physical", level: str = "link",
         dropped_tolerance_gbps: float = 0.0, baseline: str = "absolute",
     ) -> ValidationReportModel:
-        """Replay a plan op-by-op on a clone and return a typed violation list,
-        checked at EVERY intermediate state (not just endpoints). Violations:
-        mode_infeasible, spectrum_clash, ip_link_overload, dropped_traffic (incl.
-        unrouted demand), disjointness_collapse, protection_not_viable,
-        protection_oversubscribed (1:1 reserved-capacity double-booking), plus
-        invalid_plan for a malformed / bad-reference / duplicate-id plan — each
-        with state_index and a `transient` flag for the make-before-break window.
-        Read-only: ground truth is never mutated. NB: QoT is quasi-static; this
-        does not certify the switching instant (the EDFA transient is out of scope).
-        baseline="standing" reports findings already present before the plan
-        under pre_existing and does not fail on them."""
+        """Try a plan on a copy of the network and list its violations, checked after
+        EVERY step, not only at the end. The network itself is never changed.
+
+        plan: {"ops": [...]}, the steps in order. Each step is one of:
+          {"op": "provision_lightpath",
+           "lightpath": {"id", "oms_sequence", "mode_id", "center_freq_hz"},
+           "ip_link": {"id", "a_router", "z_router"}}            (ip_link is optional)
+          {"op": "teardown_lightpath", "lightpath_id"}
+          {"op": "set_modulation_format", "lightpath_id", "mode_id"}
+          {"op": "reroute_service", "service_id", "ip_path": [IP link ids],
+           "which": "working" or "protection"}                   (default "working")
+        An empty list checks the network as it is. A plan without the key `ops` counts
+        as empty too, so a misspelt key is not noticed.
+
+        Violations: mode_infeasible, spectrum_clash, ip_link_overload, dropped_traffic
+        (also a service without any path), disjointness_collapse,
+        protection_not_viable, protection_oversubscribed (more protection reserved on a
+        link than it has room for), and invalid_plan (malformed, unknown name or
+        duplicate id). `state_index` is the step after which it was seen; `transient`
+        means it is gone by the end of the plan, but it still fails the plan.
+        baseline="standing" lists problems from before the plan under `pre_existing`
+        and does not fail on them. Signal quality is computed for settled states, not
+        for the moment of switching."""
         try:
             report = _validate_plan(
                 snapshots.current(), _plan_from_dict(plan), store=results,
@@ -921,19 +954,24 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def provision_lightpath(lightpath: dict, ip_link: dict | None = None) -> dict:
-        """Light a new lightpath; optionally bind+bring-up an IP link on it.
-        Rejects a genuine spectrum clash (same frequency already occupied on
-        a shared OMS) or an off-grid `center_freq_hz` with a typed error and
-        no mutation. Also gated for COLLATERAL damage to assets other than the
-        one being provisioned: replayed as a one-op plan first, refused (typed
-        validation report, `ok=False`, no mutation) if it would collapse a
-        DIFFERENT service's disjointness, overload/oversubscribe an unrelated
-        IP link, or leave protection non-viable elsewhere. This lightpath's
-        OWN mode feasibility is never blocking -- provisioning a currently
-        mode-infeasible lightpath is a legitimate state (capacity 0 until
-        conditions improve); see the returned `mode_feasible`/`warnings`
-        instead. Mutates the current model on success — branch first
-        (snapshot_branch) to explore."""
+        """Light a new lightpath and optionally bring up an IP link on it.
+
+        lightpath: {"id", "oms_sequence": [OMS ids in order], "mode_id",
+        "center_freq_hz"}. ip_link: {"id", "a_router", "z_router"}.
+
+        Refused, changing nothing:
+        - {"error": "off_grid_frequency"}: not a channel of the grid (100 GHz apart,
+          191.4 to 196.1 THz);
+        - {"error": "spectrum_clash"}: the channel is already used on an OMS of the path;
+        - a validation report with `ok` false: an unknown or duplicate name, or new harm
+          to something else, such as another lightpath losing its last margin to the new
+          channel. `violations` lists what the change would cause, `pre_existing` the
+          problems from before it, which never refuse.
+
+        The new lightpath itself may be infeasible: its link then has capacity 0. That
+        is reported in `mode_feasible` and `warnings`, not refused.
+
+        Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         model = snapshots.current()
         oms_sequence = tuple(lightpath["oms_sequence"])
         center_freq_hz = lightpath["center_freq_hz"]
@@ -959,19 +997,19 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def teardown_lightpath(lightpath_id: str) -> dict:
-        """Tear down a lightpath and bring down every IP link bound to it.
-        Reports `affected_services` -- the blast radius, computed BEFORE the
-        teardown so it reflects what is about to be lost -- as
-        [{service_id, demand_gbps, legs}], legs being any of "working"/
-        "protection" that route through this lightpath. Gated for COLLATERAL
-        damage only: replayed as a one-op plan first, refused (typed
-        validation report, `ok=False`, no mutation, `affected_services` still
-        reported so the caller can see why) if it would collapse a service's
-        disjointness or leave protection non-viable. Dropping the traffic THIS
-        lightpath itself carried is never blocking -- that is what a teardown
-        means, and `affected_services` already reports it; a caller must still
-        be able to tear down an in-use, unprotected lightpath. Mutates the
-        current model on success — branch first to explore."""
+        """Tear down a lightpath and every IP link on it.
+
+        `affected_services` lists the services routed over it just before, as
+        [{service_id, demand_gbps, legs}], legs being "working" and/or "protection".
+        Losing the traffic it carried never refuses the call.
+
+        Refused, changing nothing, with a validation report (`ok` false, and
+        `affected_services`) if the id is unknown or the teardown would do new harm to
+        something else: take away the protection path of a service, or overload another IP
+        link with the traffic that moves there. `violations` lists what the change would
+        cause, `pre_existing` the problems from before it, which never refuse.
+
+        Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         model = snapshots.current()
         try:
             ip_link_ids = frozenset(model.ip_links_for_lightpath(lightpath_id))
@@ -999,18 +1037,21 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def set_modulation_format(lightpath_id: str, mode_id: str) -> dict:
-        """Change a lightpath's transceiver mode; the bound IP link's capacity
-        propagates automatically (capacity = f(mode), margin-gated). Gated for
-        COLLATERAL damage only: replayed as a one-op plan first, refused (typed
-        validation report, `ok=False`, no mutation) if the new mode collapses
-        a service's disjointness, leaves protection non-viable, or overloads/
-        oversubscribes an IP link OTHER than this lightpath's own bound
-        link(s). This lightpath's own resulting mode feasibility, and an
-        overload on its OWN bound link from the resulting capacity drop, are
-        never blocking -- both are the direct, expected consequence of the
-        mode change itself; see the returned `mode_feasible`/`warnings`
-        instead. Mutates the current model on success — branch first to
-        explore."""
+        """Change a lightpath's transceiver mode. The capacity of its IP link follows
+        the mode, and is 0 if the signal is too weak for it.
+
+        Never refused, only reported in `mode_feasible` and `warnings`: the new mode
+        does not work on this lightpath, or its own traffic is dropped. An overload of
+        its own IP link is not refused either; see simulate_ip_routing.
+
+        Refused, changing nothing, with a validation report (`ok` false) if a name is
+        unknown or the change would do new harm to something else: overload another IP
+        link, leave a protection path unable to carry its service, or take capacity that
+        services have reserved for protection, also on this lightpath's own link.
+        `violations` lists what the change would cause, `pre_existing` the problems
+        from before it, which never refuse.
+
+        Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         model = snapshots.current()
         op = SetModulationFormat(lightpath_id=lightpath_id, mode_id=mode_id)
         try:
@@ -1031,13 +1072,21 @@ def build_app(*, model: NetworkModel | None = None,
         basis: str = "physical", level: str = "link",
         dropped_tolerance_gbps: float = 0.0, baseline: str = "absolute",
     ) -> CommitResultModel:
-        """dry_run=True simulates on a clone and returns the would-be diff without
-        touching state. A live commit (dry_run=False) validates first, requires
-        confirm=True, then actuates; status is 'rejected' (violations),
-        'requires_approval' (unconfirmed), 'committed', or
-        'committed_with_failures' (control-plane partial failure — call reconcile).
-        baseline="standing" reports findings already present before the plan
-        under pre_existing and does not fail on them."""
+        """Carry out a plan (same format as in validate_plan). Every call validates the
+        plan first. By default (dry_run=True) nothing is changed and `diff` shows what
+        would be. To change the network pass dry_run=False and confirm=True.
+
+        `status`:
+        - 'dry_run': nothing changed; `validation.ok` says whether the plan is valid
+        - 'rejected': nothing changed, because of violations (in `validation`) or a
+          plan that cannot be carried out (in `diff.error` or `validation`)
+        - 'requires_approval': valid, but confirm=True is missing; nothing changed
+        - 'committed'
+        - 'committed_with_failures': some steps failed (in `failures`); call reconcile
+
+        `intended_snapshot_id`, after a live commit, is the argument for reconcile.
+        baseline="standing" lists problems from before the plan under `pre_existing`
+        and does not fail on them."""
         try:
             parsed = _plan_from_dict(plan)
         except Exception as exc:
