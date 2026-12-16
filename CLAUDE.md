@@ -18,8 +18,9 @@ typed result.
   `multilayer-optical-network` with tests there, release a tag, then bump the
   pin here. A computation written inside `server.py` can't be tested without
   MCP, and the library's standalone users never get it. Today's exceptions are
-  checks at the tool boundary: the occupied-wavelength check, the refusal of
-  harmful single changes, and `reroute_service`'s warnings.
+  checks at the tool boundary: the frequency check (on the grid, and free), the
+  refusal of harmful single changes, the unknown names listed by
+  `define_risk_group`, and `reroute_service`'s warnings.
 - **Disaster-agnostic.** The main client is an agent for storms and heatwaves;
   the server must not know that. No storm, flood, heat, geo or weather concept in any
   tool name, argument or docstring. Risk groups are plain asset lists
@@ -34,7 +35,6 @@ typed result.
 - **Read tools never mutate. Mutating tools act on the current state,** never on
   a named snapshot. Besides the obvious ones, these also change it:
   `define_risk_group`, `inject_degradation`, `inject_failure`, `reroute_service`,
-  `recompute_qot_under_loading` (it overwrites the stored signal quality),
   `snapshot_branch` and `snapshot_restore` (they replace it).
 - **No live plan without a check.** `commit_plan` validates the plan itself, on
   every call, and a live commit also needs `confirm=True`. No earlier
@@ -60,7 +60,7 @@ typed result.
 
 ```
 src/multilayer_optical_mcp/server.py   build_app(model=..., snapshots=..., results=...) -> MCPServer,
-                                       all @app.tool() definitions, main() (CLI entry point)
+                                       all @tool definitions (one call runs at a time), main()
 tests/conftest.py                      call_tool(app, name, **kwargs): invoke a tool without a transport;
                                        shared test networks
 tests/test_server_*.py                 one file per tool group
@@ -82,11 +82,6 @@ operating state built offline by the simulator's
 - **Branch before any what-if.** `inject_*` changes the current state. Create a
   snapshot first and restore it before committing, or the commit is judged on
   the damaged network and rejected.
-- **Old damage blocks single changes.** `provision_lightpath`,
-  `teardown_lightpath` and `set_modulation_format` also count damage that was
-  there before. Once a failure has broken any service's protection, even an
-  unrelated change is refused (reproduced 2026-12-16). Use a plan with
-  `baseline="standing"` instead.
 - **`commit_plan` judges the whole network,** not only what the plan touches.
   `baseline="standing"` sets older problems aside.
 - **Design margin is invisible.** Margins are 0.5 dB lower than GSNR minus the
@@ -102,10 +97,13 @@ operating state built offline by the simulator's
     finds them.
   - `baseline="standing"` still rejects a repair that takes several steps.
   - `inject_failure` ignores unknown names silently, and a bare site name counts
-    as one: use `roadm_1`, not `1`.
+    as one: use `roadm_1`, not `1`. `define_risk_group` does list unknown names.
   - Failing the return-direction fibre of a lightpath does not take it down.
   - Spare capacity offered to new traffic may be reserved for protection.
   - `level="link"` gives the same verdict as `level="node"`.
+  - Misspelt keys in `avoid` or `constraints` are ignored, and so is a plan's missing
+    `ops` key: the call answers as if nothing had been asked.
+  - A plan may light a frequency between two channels.
 
 ## Working here
 

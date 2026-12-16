@@ -43,7 +43,7 @@ Tools marked * change the current state.
 | **State** (read) | `get_topology`, `get_lightpaths`, `get_services`, `get_traffic_matrix`, `get_transceiver_modes`, `list_srlgs`, `get_srlg_members` |
 | **IP over optical** | `get_ip_topology`, `get_grooming_map`, `get_affected_services`, `simulate_ip_routing`, `reroute_service`* |
 | **Snapshots** | `snapshot_create`, `snapshot_branch`*, `snapshot_restore`*, `snapshot_diff` |
-| **Physical layer** (GNPy) | `compute_qot`, `recompute_qot_under_loading`*, `get_qot_breakdown`, `check_spectrum_feasibility` |
+| **Physical layer** (GNPy) | `compute_qot`, `recompute_qot_under_loading`, `get_qot_breakdown`, `check_spectrum_feasibility` |
 | **Risk groups** | `define_risk_group`*, `list_risk_groups`, `get_risk_group`, `get_exposure` |
 | **Routing and planning** | `compute_paths`, `compute_disjoint_paths`, `check_disjointness`, `solve_rsa`, `solve_allocation`, `route_service`, `compute_restoration`, `evaluate_objective` |
 | **What-if** | `whatif_margin_threshold_sweep`, `whatif_max_feasible_mode`, `inject_degradation`*, `inject_failure`*, `whatif_sensitivity` |

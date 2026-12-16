@@ -19,7 +19,8 @@ lightpath over it; with that fibre in `avoid`, none (measured).
 single-change tool refuse.
 **Example:** tearing down `lp-cand-d0000-0` is refused because the protection path of service d0069 uses it; the
 traffic it drops for d0000 alone would not block it.
-**Where:** `_BLOCKING_VIOLATION_TYPES` and `_reject_if_invalid` in `server.py`.
+Damage from before the call does not count.
+**Where:** `_reject_if_harmful` in `server.py`.
 
 ## Current state
 **What it is:** the one network that every tool reads and changes. There is no "which network" argument; only

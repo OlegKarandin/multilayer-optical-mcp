@@ -2,10 +2,22 @@
 
 _One or two lines each, newest first within a section. Source = where the decision is recorded. The contract
 rules are in `CLAUDE.md` and are not repeated here. Decisions about the network model are in the simulator's
-notes/DECISIONS.md. "Project memory" = Claude's local notes; "local docs" = the simulator folder's `docs/`, not
-in git. Before 2026-08-15 the server and the simulator were one repository._
+notes/DECISIONS.md. "Project memory" = Claude's local notes. Before 2026-08-15 the server and the simulator were
+one repository. The plans, designs and logs named as sources were removed on 2026-12-16; those up to 2026-07-19 are
+still in the simulator's git history (its notes say how to read them)._
 
 ## Decisions in force
+- 2026-12-16 — Stay on simulator v0.2.3 for now, known wrong answers included (listed in `CLAUDE.md`). Why: moving means
+  rebuilding the client's saved networks and rerunning its benchmark. Source: user ("Version B for now").
+- 2026-12-16 — A plan is rejected if any step on the way breaks something, even if the end state is fine. Why: it
+  protects live traffic; light the replacement first. Source: user.
+- 2026-12-16 — `commit_plan` validates the plan again by itself. Why: the network may have changed since the last
+  check. Source: user.
+- 2026-12-16 — Protection capacity is fully reserved: two services never share backup capacity. It uses more capacity
+  than shared protection; name it as a modelling assumption in a paper. Source: user.
+- 2026-12-16 — Risk groups accept names the network does not know (a power station, say), but `define_risk_group` lists
+  them in its answer (`unknown_asset_ids`), so that a typo shows. Source: user.
+- 2026-12-16 — No tool creates a service: the agent moves traffic, it does not invent demand. Source: user.
 - 2026-12-16 — Single changes (`provision_lightpath`, `teardown_lightpath`, `set_modulation_format`) ignore damage that
   was there before the call; only new harm to other assets refuses them. Why: after a failure even a repair was
   refused. Source: user.
@@ -16,7 +28,6 @@ in git. Before 2026-08-15 the server and the simulator were one repository._
 - 2026-12-16 — The end-to-end test sets older problems aside with `baseline="standing"`. It replaces the choice of
   2026-07-27 to repair every violation in the network first; that option did not exist then. Source: user.
 - 2026-12-16 — Old plans and reviews whose content the notes now hold are removed, after a backup. Source: user.
-- 2026-12-15 — The server uses simulator v0.2.3. Source: user, simulator's DECISIONS.md; pull request 6.
 - 2026-08-24 — Plans, designs and reviews stay out of git; only code and main documents are committed. Source:
   simulator commit `f2ff8d2`; user's global instructions.
 - 2026-08-15 — Server and simulator are separate repositories, and the server installs a simulator tag. Why: the
@@ -24,7 +35,7 @@ in git. Before 2026-08-15 the server and the simulator were one repository._
 - 2026-08-04 — `provision_lightpath`, `teardown_lightpath` and `set_modulation_format` check themselves first and are
   refused only if they harm *other* assets. Their own direct effects (the mode does not work, the traffic they
   carried drops, their own link overloads) are reported, not blocked. Why: tearing down a lightpath in use can be
-  intended. They need no `confirm`. Source: user, project memory.
+  intended. Capacity reserved for protection on their own link still refuses. They need no `confirm`. Source: user, project memory.
 - 2026-08-04 — `compute_restoration` brings back the working path only and sets `protection_pending`; protecting the
   service again is a second step by the caller. Source: user, project memory.
 - 2026-08-04 — Disjointness results say whether `level` had any effect (`level_applied`), because it has none for
@@ -36,7 +47,7 @@ in git. Before 2026-08-15 the server and the simulator were one repository._
   same work log, "locked in with the user".
 - 2026-07-24 — `avoid.risk_groups` matches runtime risk groups only; design-time groups go under `avoid.srlgs`.
   Breaking change on purpose: one key for both avoided too much when names collided. Source: open-work list,
-  section 6; plan of 2026-07-24 (local docs).
+  section 6; plan of 2026-07-24.
 - 2026-07-14 — Building a loaded network is an offline job, never a tool. Why: the server works on a network that is
   already operating. Source: user corrected the first draft, project memory.
 - 2026-07-13 — One tool, `route_service`, covers first-time routing and restoration. It returns a ranked menu and
@@ -53,6 +64,10 @@ in git. Before 2026-08-15 the server and the simulator were one repository._
   plan of 2026-06-02.
 
 ## Rejected or tried and failed (do not propose again without new evidence)
+- 2026-12-16 — Using the simulator's estimate of signal quality (`increment_cache`) in the routing tools. Why not: it is
+  about 3 times faster, but results differ from the exact ones by up to 0.43 dB, some modes and the order of some
+  routes change, and the answer depends on earlier calls (measured on `german_17` and the client's networks).
+  Source: user's condition that results match.
 - 2026-12-16 — A heatwave end-to-end test here (planned 2026-07-26). Why not: the client tests its heat case against
   this server. Source: user.
 - 2026-08-04 — Refusing a single change on *any* violation. Why not: it blocked legitimate changes (two existing
