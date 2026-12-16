@@ -1,140 +1,67 @@
-"""Tests for the FastMCP server shell (phase 1 & 2 tools).
-
-FastMCP 1.27.x API notes:
-- app._tool_manager._tools  is the dict[name, Tool]
-- app._tool_manager.list_tools()  is synchronous, returns list[Tool]
-- app._tool_manager.call_tool(name, args)  is a coroutine
-
-We call tool functions directly via app._tool_manager._tools[name].fn(...)
-so that the test suite stays synchronous and independent of async machinery.
-"""
-
-from __future__ import annotations
+"""The tool list, the transceiver modes and the snapshot tools."""
+import pytest
 
 from multilayer_optical_mcp.server import build_app
+from multilayer_optical_network.model.modes import default_modes
 from tests.conftest import call_tool
 
-_EXPECTED_TOOLS = {
-    "get_transceiver_modes",
-    "snapshot_create",
-    "snapshot_branch",
-    "snapshot_restore",
-    "snapshot_diff",
-    "compute_qot",
-    "recompute_qot_under_loading",
-    "get_qot_breakdown",
+# Clients call tools by name, so renaming or removing one is a breaking change.
+TOOL_NAMES = {
+    "check_disjointness", "check_spectrum_feasibility", "commit_plan",
+    "compute_disjoint_paths", "compute_paths", "compute_qot", "compute_restoration",
+    "define_risk_group", "evaluate_objective", "get_affected_services", "get_exposure",
+    "get_grooming_map", "get_ip_topology", "get_lightpaths", "get_qot_breakdown",
+    "get_risk_group", "get_services", "get_srlg_members", "get_topology",
+    "get_traffic_matrix", "get_transceiver_modes", "inject_degradation", "inject_failure",
+    "list_risk_groups", "list_srlgs", "provision_lightpath", "recompute_qot_under_loading",
+    "reconcile", "reroute_service", "route_service", "set_modulation_format",
+    "simulate_ip_routing", "snapshot_branch", "snapshot_create", "snapshot_diff",
+    "snapshot_restore", "solve_allocation", "solve_rsa", "teardown_lightpath",
+    "validate_plan", "whatif_margin_threshold_sweep", "whatif_max_feasible_mode",
+    "whatif_sensitivity",
 }
 
 
-# ---------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------
-
-def _tool_names(app) -> set[str]:
-    """Return the set of registered tool names."""
-    return set(app._tool_manager._tools.keys())
+def test_the_tool_names_are_the_published_ones():
+    assert set(build_app()._tool_manager._tools) == TOOL_NAMES
 
 
-# ---------------------------------------------------------------------------
-# tests
-# ---------------------------------------------------------------------------
+def test_get_transceiver_modes_reports_every_mode():
+    rows = call_tool(build_app(), "get_transceiver_modes")
+    assert rows == [
+        {"id": m.id, "bitrate_gbps": m.bitrate_gbps,
+         "required_gsnr_db": m.required_gsnr_db,
+         "symbol_rate_baud": m.symbol_rate_baud,
+         "channel_spacing_hz": m.channel_spacing_hz}
+        for m in default_modes().list()]
 
-def test_build_app_returns_mcpserver_instance():
-    from mcp.server import MCPServer
+
+def test_snapshot_branch_returns_the_branch_point():
     app = build_app()
-    assert isinstance(app, MCPServer)
-
-
-def test_server_registers_phase_1_and_2_tools():
-    app = build_app()
-    registered = _tool_names(app)
-    assert _EXPECTED_TOOLS.issubset(registered), (
-        f"Missing: {_EXPECTED_TOOLS - registered}"
-    )
-
-
-def test_get_transceiver_modes_returns_eleven_yaml_modes():
-    app = build_app()
-    modes = call_tool(app, "get_transceiver_modes")
-    assert isinstance(modes, list)
-    assert len(modes) == 11, f"Expected 11 modes, got {len(modes)}: {modes}"
-
-
-def test_get_transceiver_modes_has_correct_ids():
-    app = build_app()
-    modes = call_tool(app, "get_transceiver_modes")
-    ids = {m["id"] for m in modes}
-    # spot-check lowest and highest bitrate modes
-    assert "300G@4.8dB" in ids, f"300G@4.8dB missing from {ids}"
-    assert "800G@15.1dB" in ids, f"800G@15.1dB missing from {ids}"
-
-
-def test_get_transceiver_modes_fields():
-    app = build_app()
-    modes = call_tool(app, "get_transceiver_modes")
-    required_keys = {"id", "bitrate_gbps", "required_gsnr_db", "symbol_rate_baud", "channel_spacing_hz"}
-    for m in modes:
-        assert required_keys == set(m.keys()), f"Unexpected keys in mode: {m}"
-
-
-def test_snapshot_create_returns_id():
-    app = build_app()
-    result = call_tool(app, "snapshot_create")
-    assert "id" in result
-    assert isinstance(result["id"], str)
-    assert len(result["id"]) == 32  # uuid4 hex
-
-
-def test_snapshot_branch_requires_valid_parent():
-    app = build_app()
-    snap = call_tool(app, "snapshot_create")
-    branch = call_tool(app, "snapshot_branch", parent_id=snap["id"])
-    assert "id" in branch
-    # branch() names the branch POINT -- it echoes the parent id rather than
-    # minting a fresh one (SnapshotStore.branch() collapses onto restore()).
-    assert branch["id"] == snap["id"]
-    # current() is now a clone of that state; snapshotting it again mints a
-    # genuinely new id, per the documented "call snapshot_create() again" step.
-    after = call_tool(app, "snapshot_create")
-    assert after["id"] != snap["id"]
+    snap = call_tool(app, "snapshot_create")["id"]
+    assert call_tool(app, "snapshot_branch", parent_id=snap) == {"id": snap}
+    # Naming the state after the branch point takes a new snapshot.
+    assert call_tool(app, "snapshot_create")["id"] != snap
 
 
 def test_snapshot_restore_returns_restored_key():
     app = build_app()
-    snap = call_tool(app, "snapshot_create")
-    result = call_tool(app, "snapshot_restore", snapshot_id=snap["id"])
-    assert result == {"restored": snap["id"]}
+    snap = call_tool(app, "snapshot_create")["id"]
+    assert call_tool(app, "snapshot_restore", snapshot_id=snap) == {"restored": snap}
 
 
 def test_snapshot_diff_returns_structured_delta():
     app = build_app()
-    a = call_tool(app, "snapshot_create")
-    b = call_tool(app, "snapshot_create")
-    diff = call_tool(app, "snapshot_diff", a_id=a["id"], b_id=b["id"])
-    # diff should have the standard delta keys
-    assert "lightpaths" in diff
-    assert "fibers" in diff
-    assert "amplifiers" in diff
+    a = call_tool(app, "snapshot_create")["id"]
+    b = call_tool(app, "snapshot_create")["id"]
+    assert {"lightpaths", "fibers", "amplifiers"} <= set(
+        call_tool(app, "snapshot_diff", a_id=a, b_id=b))
 
 
-def test_snapshot_restore_on_expired_id_returns_typed_error():
-    """Regression for the audit's Critical finding: an evicted/unknown
-    snapshot id must return a typed error, not raise KeyError."""
-    from multilayer_optical_mcp.server import build_app
-    app = build_app()
-    out = call_tool(app, "snapshot_restore", snapshot_id="nope")
-    assert "error" in out
-
-
-def test_snapshot_branch_on_expired_id_returns_typed_error():
-    from multilayer_optical_mcp.server import build_app
-    app = build_app()
-    out = call_tool(app, "snapshot_branch", parent_id="nope")
-    assert "error" in out
-
-
-def test_snapshot_diff_on_expired_id_returns_typed_error():
-    from multilayer_optical_mcp.server import build_app
-    app = build_app()
-    out = call_tool(app, "snapshot_diff", a_id="nope", b_id="also-nope")
-    assert "error" in out
+@pytest.mark.parametrize("tool, args", [
+    ("snapshot_restore", {"snapshot_id": "nope"}),
+    ("snapshot_branch", {"parent_id": "nope"}),
+    ("snapshot_diff", {"a_id": "nope", "b_id": "also-nope"}),
+])
+def test_an_unknown_snapshot_id_is_a_typed_error(tool, args):
+    assert "error" in call_tool(build_app(), tool, **args)

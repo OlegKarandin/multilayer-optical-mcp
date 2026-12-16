@@ -18,8 +18,7 @@ def test_server_main_rejects_state_without_topology(monkeypatch, capsys):
 
 def test_server_main_reports_a_fingerprint_mismatch_without_a_traceback(
         monkeypatch, tmp_path, capsys):
-    # The realistic real-world failure: topology got rebuilt, state file did
-    # not. main() must fail with a structured message, not a raw traceback.
+    # The usual cause: the topology was rebuilt and the state file was not.
     other = tmp_path / "other.json"
     changed = json.loads(json.dumps(TOPOLOGY))
     changed["graph"]["edges"][0]["length_km"] = 999.0
