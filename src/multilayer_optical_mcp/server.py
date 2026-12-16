@@ -939,6 +939,7 @@ def build_app(*, model: NetworkModel | None = None,
             rejection["affected_services"] = affected_services
             return rejection
         _apply_op(model, op)
+        _recompute_if_possible(model, results)  # the neighbours lost an interferer
         return {"torn_down": lightpath_id, "affected_services": affected_services}
 
     @app.tool()

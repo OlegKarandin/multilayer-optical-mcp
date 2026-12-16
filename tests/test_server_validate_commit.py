@@ -67,6 +67,18 @@ def test_teardown_removes_the_lightpath(span_app):
     assert _lightpath_ids(span_app) == set()
 
 
+def test_teardown_leaves_the_neighbours_with_qot(span_app):
+    light(span_app, "lp1")
+    light(span_app, "lp2", freq=FREQ + 100e9)
+    light(span_app, "lp3", freq=FREQ + 200e9)
+    n = current(span_app)
+    before = n.get_qot_state("lp1").gsnr_db
+    call_tool(span_app, "teardown_lightpath", lightpath_id="lp2")
+    assert n.get_qot_state("lp1").gsnr_db > before  # one interferer fewer
+    links = call_tool(span_app, "get_ip_topology")["ip_links"]
+    assert [link["capacity_gbps"] for link in links] == [300.0, 300.0]
+
+
 def test_teardown_reports_the_traffic_it_drops_and_does_not_refuse(span_app):
     light(span_app, "lp1")
     current(span_app).add_service(
