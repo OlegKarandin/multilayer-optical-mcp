@@ -1,4 +1,5 @@
 
+from multilayer_optical_mcp import server
 from multilayer_optical_mcp.server import build_app
 from multilayer_optical_network.model.assets import FiberType
 from multilayer_optical_network.model.ip_assets import Router, Service
@@ -276,7 +277,7 @@ def test_validate_plan_tool_labels_internal_error_distinctly(monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr("multilayer_optical_network.model.validate.validate_plan", _boom)
+    monkeypatch.setattr(server, "_validate_plan", _boom)
     app = build_app()
     _seed(app)
     plan = {"ops": [{"op": "provision_lightpath",
@@ -295,7 +296,7 @@ def test_provision_lightpath_tool_labels_internal_error_distinctly(monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr("multilayer_optical_network.model.validate.validate_plan", _boom)
+    monkeypatch.setattr(server, "_validate_plan", _boom)
     app = build_app()
     n = _seed(app)
     out = call_tool(app, "provision_lightpath",
@@ -316,7 +317,7 @@ def test_commit_plan_tool_labels_internal_error_distinctly(monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr("multilayer_optical_network.model.plan.plan_from_dict", _boom)
+    monkeypatch.setattr(server, "_plan_from_dict", _boom)
     app = build_app()
     _seed(app)
     plan = {"ops": [{"op": "provision_lightpath",

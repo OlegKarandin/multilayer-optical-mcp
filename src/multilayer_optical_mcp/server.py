@@ -1,37 +1,324 @@
-"""FastMCP server shell — phase 1 & 2 tools.
+"""MCP server over the multilayer-optical-network simulator.
 
-Exposes:
-  - get_transceiver_modes
-  - snapshot_create / snapshot_branch / snapshot_restore / snapshot_diff
-  - compute_qot
-  - recompute_qot_under_loading
-  - get_qot_breakdown
+`build_app` registers every tool; each one converts its arguments, calls the
+simulator and serializes the typed result. The helpers above it are shared by
+several tools or too long to read inline. `main` is the command-line entry point.
+
+Simulator functions are imported with a leading underscore because most tools
+have the same name as the function they call.
 """
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import asdict
 
 from mcp.server import MCPServer
 
-from multilayer_optical_network.model.assets import Direction
-from multilayer_optical_network.model.modes import default_modes
-from multilayer_optical_network.model.network import NetworkModel
-from multilayer_optical_network.model.qot_results import QoTResultStore, HarvestCache
-from multilayer_optical_network.model.snapshots import SnapshotStore
-from multilayer_optical_network.model.violations import ValidationReportModel, CommitResultModel
-from multilayer_optical_network.gnpy_adapter.loading import Channel, LoadingState
 from multilayer_optical_network.gnpy_adapter.adapter import (
     compute_qot as _compute_qot,
-    recompute_qot_under_loading as _recompute,
+    recompute_qot_under_loading as _recompute_qot_under_loading,
     unattributed_channel_freqs_hz as _unattributed_channel_freqs_hz,
 )
+from multilayer_optical_network.gnpy_adapter.loading import Channel, LoadingState
+from multilayer_optical_network.model.allocation import (
+    make_adapter_evaluator,
+    solve_allocation as _solve_allocation,
+    solve_rsa as _solve_rsa,
+)
+from multilayer_optical_network.model.assets import Direction, Lightpath
+from multilayer_optical_network.model.commit import (
+    CommitResult, commit_plan as _commit_plan, reconcile as _reconcile,
+)
+from multilayer_optical_network.model.exposure import compute_exposure as _compute_exposure
+from multilayer_optical_network.model.ip_assets import IPLink, Service
+from multilayer_optical_network.model.ip_routing import (
+    affected_services as _affected_services,
+    offered_load_per_link as _offered_load_per_link,
+    reserved_capacity_per_link as _reserved_capacity_per_link,
+    simulate_ip_routing as _simulate_ip_routing,
+)
+from multilayer_optical_network.model.json_safety import safe_float as _safe_float
+from multilayer_optical_network.model.modes import default_modes
+from multilayer_optical_network.model.network import NetworkModel
+from multilayer_optical_network.model.objective import evaluate_objective as _evaluate_objective
+from multilayer_optical_network.model.plan import (
+    Plan, PlanError, PlanOp, ProvisionLightpath, SetModulationFormat, TeardownLightpath,
+    apply_op as _apply_op,
+    plan_from_dict as _plan_from_dict,
+    service_oms_sequence as _service_oms_sequence,
+)
+from multilayer_optical_network.model.qot_results import HarvestCache, QoTResultStore
+from multilayer_optical_network.model.restoration import compute_restoration as _compute_restoration
+from multilayer_optical_network.model.route_service import route_service as _route_service
+from multilayer_optical_network.model.snapshots import SnapshotStore
+from multilayer_optical_network.model.solvers import (
+    check_disjointness as _check_disjointness,
+    compute_disjoint_paths as _compute_disjoint_paths,
+    compute_paths as _compute_paths,
+)
+from multilayer_optical_network.model.spectrum import (
+    SpectrumGrid, check_spectrum_feasibility as _check_spectrum_feasibility,
+)
+from multilayer_optical_network.model.validate import (
+    recompute_if_possible as _recompute_if_possible, validate_plan as _validate_plan,
+)
+from multilayer_optical_network.model.views import (
+    affected_services_dict, allocation_result_dict, commit_result_dict,
+    degradation_report_dict, disjointness_result_dict, drift_report_dict,
+    failure_report_dict, feasibility_result_dict, grooming_map_dict,
+    ip_routing_result_dict, ip_topology_dict, lightpaths_dict, margin_sweep_dict,
+    max_feasible_mode_dict, objective_result_dict, placement_result_dict,
+    restoration_result_dict, risk_groups_dict, route_service_result_dict,
+    routing_result_dict, sensitivity_result_dict, services_dict, srlgs_dict,
+    topology_dict, traffic_matrix_dict, validation_report_dict,
+)
+from multilayer_optical_network.model.violations import CommitResultModel, ValidationReportModel
+from multilayer_optical_network.model.whatif import (
+    inject_degradation as _inject_degradation,
+    inject_failure as _inject_failure,
+    margin_threshold_sweep as _margin_threshold_sweep,
+    max_feasible_mode_view as _max_feasible_mode_view,
+    whatif_sensitivity as _whatif_sensitivity,
+)
+from multilayer_optical_network.state_file import StateFileError, load_model_from_state_file
+from multilayer_optical_network.topology_loader import load_model_from_topology_file
 
+
+# ---------------------------------------------------------------- loading states
+
+def _channel_from_dict(c: dict) -> Channel:
+    return Channel(
+        center_freq_hz=c["center_freq_hz"],
+        slot_width_hz=c["slot_width_hz"],
+        # Missing or None means the transmitter's default power; 0.0 means 0 dBm.
+        power_dbm=c.get("power_dbm"),
+        mode_id=c["mode_id"],
+    )
+
+
+def _network_loading(channels: list[dict]) -> LoadingState:
+    """Channels lit anywhere in the network. A repeated frequency is legal: the
+    same wavelength can be reused on disjoint fibers."""
+    return LoadingState(channels=tuple(_channel_from_dict(c) for c in channels))
+
+
+def _single_path_loading(channels: list[dict]) -> LoadingState:
+    """Channels that all travel ONE path. Two carriers at the same frequency on
+    one fiber are an error GNPy would not report, so build the state with
+    union(), which raises on a clash."""
+    loading = LoadingState.empty()
+    for c in channels:
+        loading = loading.union(LoadingState(channels=(_channel_from_dict(c),)))
+    return loading
+
+
+# --------------------------------------------------- errors and small serializers
+
+def _plan_error_message(exc: Exception) -> str:
+    """A PlanError describes the caller's plan. Anything else is a bug on our
+    side, and the message must not blame the plan for it."""
+    if isinstance(exc, PlanError):
+        return str(exc)
+    return f"unexpected internal error (not a plan-structure problem): {exc}"
+
+
+def _invalid_plan_report(exc: Exception) -> dict:
+    """A failed validation report for a plan that could not be validated."""
+    return {
+        "ok": False, "num_states": 0,
+        "violations": [{"type": "invalid_plan", "state_index": 0,
+                        "asset_id": None, "transient": False,
+                        "message": _plan_error_message(exc)}],
+    }
+
+
+def _risk_group_dict(rg) -> dict:
+    return {"id": rg.id, "asset_ids": list(rg.asset_ids), "metadata": dict(rg.metadata)}
+
+
+# ---------------------------- checks and reports for the single-change tools
+# (provision_lightpath, teardown_lightpath, set_modulation_format, reroute_service)
+
+def _occupied_slot_error(
+    model: NetworkModel, oms_sequence: tuple, center_freq_hz: float,
+) -> dict | None:
+    """Typed error if center_freq_hz is off the grid or already lit on an OMS of
+    the path; None if it is free. Existing off-grid lightpaths are skipped
+    (build_spectrum_state would raise on them): they are not this request's fault."""
+    grid = SpectrumGrid.default()
+    try:
+        slot = grid.slot_of(center_freq_hz)
+    except ValueError as exc:
+        return {
+            "error": "off_grid_frequency",
+            "detail": str(exc),
+            "center_freq_hz": center_freq_hz,
+        }
+    requested = set(oms_sequence)
+    clashes: dict[str, list[str]] = {}
+    for lp in model.list_lightpaths():
+        try:
+            lp_slot = grid.slot_of(lp.center_freq_hz)
+        except ValueError:
+            continue
+        if lp_slot != slot:
+            continue
+        for oms_id in lp.oms_sequence:
+            if oms_id in requested:
+                clashes.setdefault(oms_id, []).append(lp.id)
+    if not clashes:
+        return None
+    return {
+        "error": "spectrum_clash",
+        "detail": (
+            f"center_freq_hz {center_freq_hz:.6e} Hz (slot {slot}) is already "
+            f"occupied on OMS {sorted(clashes)} by existing lightpath(s); "
+            f"retune to a free slot on those OMS or choose a different path."
+        ),
+        "slot": slot,
+        "center_freq_hz": center_freq_hz,
+        "oms_clashes": [{"oms_id": oms_id, "lightpaths": sorted(lps)}
+                        for oms_id, lps in sorted(clashes.items())],
+    }
+
+
+# Violations that refuse a single-change tool call: damage to something other
+# than what the caller asked to change. mode_infeasible and dropped_traffic are
+# left out because they are the expected effect of the change itself (lighting a
+# lightpath that is infeasible today, tearing down one that carries traffic);
+# the tools report those through `warnings` and `affected_services`.
+_BLOCKING_VIOLATION_TYPES = frozenset({
+    "disjointness_collapse", "ip_link_overload", "protection_oversubscribed",
+    "protection_not_viable", "spectrum_clash", "invalid_plan",
+})
+
+
+def _reject_if_invalid(
+    model: NetworkModel, op: PlanOp, results: QoTResultStore, *, own_ip_links: frozenset,
+) -> dict | None:
+    """Replay `op` as a one-op plan on a clone. Returns the validation report if
+    it has a blocking violation, else None.
+
+    `own_ip_links` are the IP links bound to the lightpath being changed. An
+    overload there does not block: capacity follows the mode, so it is a direct
+    effect of the change. An overload on any other link does block."""
+    try:
+        report = _validate_plan(model, Plan(ops=(op,)), store=results)
+    except Exception as exc:
+        return _invalid_plan_report(exc)
+    for v in report.violations:
+        own_overload = v.type.value == "ip_link_overload" and v.asset_id in own_ip_links
+        if v.type.value in _BLOCKING_VIOLATION_TYPES and not own_overload:
+            return validation_report_dict(report)
+    return None
+
+
+def _recompute_and_report_qot(
+    model: NetworkModel, results: QoTResultStore, lightpath_id: str,
+) -> dict:
+    """Recompute QoT after a change to a lightpath (until then its IP capacity is
+    unknown) and report it, with a warning if the lightpath is left unusable."""
+    _recompute_if_possible(model, results)
+    try:
+        st = model.get_qot_state(lightpath_id)
+    except LookupError:
+        return {
+            "gsnr_db": None, "osnr_db": None, "margin_db": None,
+            "mode_feasible": None,
+            "warnings": [
+                f"lightpath {lightpath_id!r}: QoT could not be determined "
+                f"(recompute failed or found nothing to seed); derived "
+                f"capacity for any IP link bound to this lightpath reads "
+                f"as unknown until the next successful recompute."
+            ],
+        }
+    warnings: list[str] = []
+    if not st.mode_feasible:
+        links = sorted(model.ip_links_for_lightpath(lightpath_id))
+        link_note = (f"bound IP link(s) {links} now derive capacity 0 Gbps"
+                     if links else
+                     "no IP link is currently bound to this lightpath")
+        warnings.append(
+            f"lightpath {lightpath_id!r}: margin_db={st.margin_db:.3f} < 0 "
+            f"(delivered GSNR is below the mode's required threshold); "
+            f"{link_note} as a direct consequence of the margin-"
+            f"feasibility gate (capacity = f(mode) only when margin >= 0)."
+        )
+    return {
+        "gsnr_db": _safe_float(st.gsnr_db),
+        "osnr_db": _safe_float(st.osnr_db),
+        "margin_db": _safe_float(st.margin_db),
+        "mode_feasible": st.mode_feasible,
+        "warnings": warnings,
+    }
+
+
+def _reroute_overload_warnings(model: NetworkModel, ip_path: list[str], which: str) -> list[str]:
+    """Links of the new path that are now over capacity. offered_load_per_link
+    counts working paths only, so a protection reroute also adds the capacity
+    reserved for protection."""
+    load = _offered_load_per_link(model)
+    reserved = _reserved_capacity_per_link(model) if which == "protection" else {}
+    warnings: list[str] = []
+    for ip_id in ip_path:
+        offered = load[ip_id]
+        try:
+            cap = model.ip_link_capacity_gbps(ip_id)
+        except LookupError:
+            warnings.append(
+                f"IP link {ip_id!r}: derived capacity is unknown (no QoT "
+                f"recorded yet for its bound lightpath) -- offered load "
+                f"{offered:.3f} Gbps cannot be checked against capacity "
+                f"until the next recompute."
+            )
+            continue
+        res = reserved.get(ip_id, 0.0)
+        committed = offered + res
+        if res > 0 and committed > cap:
+            warnings.append(
+                f"IP link {ip_id!r} is protection-reservation "
+                f"oversubscribed on the new protection path: working "
+                f"load {offered:.3f} Gbps + reserved protection "
+                f"{res:.3f} Gbps = {committed:.3f} Gbps > derived "
+                f"capacity {cap:.3f} Gbps."
+            )
+        elif offered > cap:
+            warnings.append(
+                f"IP link {ip_id!r} is oversubscribed on the new {which} "
+                f"path: offered load {offered:.3f} Gbps > derived "
+                f"capacity {cap:.3f} Gbps."
+            )
+    return warnings
+
+
+def _lost_disjointness_warnings(model: NetworkModel, svc: Service) -> list[str]:
+    """Warn if the service's two legs share a span. Needs both legs."""
+    if not (svc.working_path and svc.protection_path):
+        return []
+    endpoints = (model.get_router(svc.src_router).site,
+                 model.get_router(svc.dst_router).site)
+    result = _check_disjointness(
+        model, _service_oms_sequence(model, svc.working_path),
+        _service_oms_sequence(model, svc.protection_path),
+        basis="physical", level="link",
+        endpoints_a=endpoints, endpoints_b=endpoints)
+    if result.disjoint:
+        return []
+    return [
+        f"service {svc.id!r}: working and protection paths are no "
+        f"longer disjoint under basis=physical/level=link after "
+        f"this reroute -- shared_assets={list(result.shared_assets)}, "
+        f"shared_groups={list(result.shared_groups)}."
+    ]
+
+
+# ------------------------------------------------------------------------- tools
 
 def build_app(*, model: NetworkModel | None = None,
               snapshots: SnapshotStore | None = None,
               results: QoTResultStore | None = None) -> MCPServer:
-    """Construct and return the MCPServer application with all phase 1-2 tools."""
+    """Build the server. `app._snapshots` exposes the snapshot store to the tests."""
     app = MCPServer("multilayer-optical-mcp")
     modes = default_modes()
     if snapshots is None:
@@ -39,17 +326,10 @@ def build_app(*, model: NetworkModel | None = None,
                                    max_snapshots=64, ttl_seconds=3600)
     if results is None:
         results = QoTResultStore(max_results=512, ttl_seconds=600)
-    # One shared, content-addressed HarvestCache for the whole server, not one
-    # per tool call. Its key (adapter.harvest_cache_key: path + direction +
-    # mode + physical fingerprint pulled fresh from whichever `model` is
-    # passed at call time) already encodes every input that determines the
-    # harvested GSNR vector, so a mutated amp/fiber (inject_degradation) or a
-    # different snapshot/branch flips the key instead of hitting a stale
-    # entry -- the same no-invalidation-needed contract QoTCache already
-    # relies on (see qot_results.HarvestCache docstring). A fresh instance per
-    # call defeats the whole point: solve_rsa/solve_allocation/
-    # compute_restoration/route_service each probe the same paths repeatedly
-    # within and across calls, and a per-call cache starts cold every time.
+    app._snapshots = snapshots  # type: ignore[attr-defined]
+    # One cache for the whole server: the solvers probe the same paths again and
+    # again, within and across calls. It never needs invalidating, because its key
+    # covers everything that determines the result.
     harvest_cache = HarvestCache()
 
     @app.tool()
@@ -102,36 +382,6 @@ def build_app(*, model: NetworkModel | None = None,
         except KeyError as exc:
             return {"error": "unknown or expired snapshot id", "id": str(exc)}
 
-    def _channel_from_dict(c: dict) -> Channel:
-        return Channel(
-            center_freq_hz=c["center_freq_hz"],
-            slot_width_hz=c["slot_width_hz"],
-            # S2-2: omit or pass null for the tx_power default; a literal
-            # 0.0 now means 0 dBm, not "don't care".
-            power_dbm=c.get("power_dbm"),
-            mode_id=c["mode_id"],
-        )
-
-    def _loading_from(channels: list[dict]) -> LoadingState:
-        return LoadingState(channels=tuple(_channel_from_dict(c) for c in channels))
-
-    def _single_path_loading_from(channels: list[dict]) -> LoadingState:
-        """Like _loading_from, but for callers whose `channels` propagate along
-        ONE physical path (compute_qot, whatif_sensitivity): two carriers at the
-        same frequency on one fiber is a real bug (a malformed SI gnpy would
-        silently mispropagate), unlike recompute_qot_under_loading's network-wide
-        comb, which legitimately tolerates the same frequency reused on disjoint
-        fibers (see whatif.loading_from_model's docstring) -- so this helper, and
-        only this one, folds through LoadingState.union(). A caller-constructed
-        clash -- e.g. a hand-built make-before-break old-U-new comb (CLAUDE.md's
-        loading-state contract: "current U {new_channel}") that accidentally
-        repeats a frequency -- raises here instead of silently corrupting the
-        propagation."""
-        loading = LoadingState.empty()
-        for c in channels:
-            loading = loading.union(LoadingState(channels=(_channel_from_dict(c),)))
-        return loading
-
     @app.tool()
     def compute_qot(
         oms_sequence: list[str],
@@ -150,7 +400,7 @@ def build_app(*, model: NetworkModel | None = None,
             oms_sequence=tuple(oms_sequence),
             direction=Direction(direction),
             mode_id=mode_id,
-            loading=_single_path_loading_from(loading_channels),
+            loading=_single_path_loading(loading_channels),
         )
         return {
             "gsnr_db": state.gsnr_db,
@@ -173,12 +423,9 @@ def build_app(*, model: NetworkModel | None = None,
         docstring in gnpy_adapter/adapter.py for why, and its documented limitation
         for same-frequency reroutes).
         """
-        loading = _loading_from(loading_channels)
-        out = _recompute(
-            model=snapshots.current(),
-            store=results,
-            loading=loading,
-        )
+        loading = _network_loading(loading_channels)
+        out = _recompute_qot_under_loading(
+            model=snapshots.current(), store=results, loading=loading)
         broadcast_hz = _unattributed_channel_freqs_hz(snapshots.current(), loading)
         result = {
             lp: {
@@ -205,69 +452,6 @@ def build_app(*, model: NetworkModel | None = None,
             "limiting_element_id": bd.limiting_element_id,
             "snapshots": [asdict(s) for s in bd.snapshots],
         }
-
-    from multilayer_optical_network.model.views import (
-        topology_dict, lightpaths_dict, services_dict,
-        traffic_matrix_dict, srlgs_dict, risk_groups_dict,
-        routing_result_dict, disjointness_result_dict,
-        feasibility_result_dict, placement_result_dict, allocation_result_dict,
-        ip_topology_dict, grooming_map_dict, ip_routing_result_dict,
-        affected_services_dict,
-        margin_sweep_dict, degradation_report_dict, failure_report_dict,
-        restoration_result_dict, max_feasible_mode_dict, sensitivity_result_dict,
-        _safe_float,
-    )
-    from multilayer_optical_network.model.restoration import compute_restoration as _compute_restoration
-    from multilayer_optical_network.model.whatif import (
-        margin_threshold_sweep as _margin_sweep,
-        max_feasible_mode_view as _max_feasible_mode_view,
-        inject_degradation as _inject_degradation,
-        inject_failure as _inject_failure,
-        whatif_sensitivity as _whatif_sensitivity,
-    )
-    from multilayer_optical_network.model.exposure import compute_exposure
-    from multilayer_optical_network.model.solvers import (
-        compute_paths as _compute_paths,
-        check_disjointness as _check_disjointness,
-        compute_disjoint_paths as _compute_disjoint_paths,
-    )
-    from multilayer_optical_network.model.spectrum import (
-        SpectrumGrid, check_spectrum_feasibility as _check_spectrum_feasibility,
-    )
-    from multilayer_optical_network.model.allocation import (
-        make_adapter_evaluator,
-        solve_rsa as _solve_rsa,
-        solve_allocation as _solve_allocation,
-    )
-    from multilayer_optical_network.model.ip_routing import (
-        simulate_ip_routing as _simulate_ip_routing,
-        offered_load_per_link as _offered_load_per_link,
-        reserved_capacity_per_link as _reserved_capacity_per_link,
-        affected_services as _affected_services,
-    )
-    from multilayer_optical_network.model.plan import (
-        Plan, plan_from_dict, ProvisionLightpath, TeardownLightpath,
-        SetModulationFormat, apply_op, PlanError,
-        service_oms_sequence as _service_oms_sequence,
-    )
-    from multilayer_optical_network.model.assets import Lightpath as _Lightpath
-    from multilayer_optical_network.model.ip_assets import IPLink as _IPLink
-    from multilayer_optical_network.model.validate import (
-        validate_plan as _validate_plan, recompute_if_possible as _recompute_if_possible,
-    )
-    from multilayer_optical_network.model.commit import (
-        commit_plan as _commit_plan, reconcile as _reconcile,
-        CommitResult as _CommitResult,
-    )
-    from multilayer_optical_network.model.views import (
-        validation_report_dict, commit_result_dict, drift_report_dict,
-        objective_result_dict, route_service_result_dict,
-    )
-    from multilayer_optical_network.model.route_service import route_service as _route_service
-    from multilayer_optical_network.model.objective import evaluate_objective as _evaluate_objective
-
-    # Expose the SnapshotStore on the app so tests can reach the current model.
-    app._snapshots = snapshots  # type: ignore[attr-defined]
 
     @app.tool()
     def get_topology(layer: str = "both") -> dict:
@@ -345,69 +529,8 @@ def build_app(*, model: NetworkModel | None = None,
         else:
             raise ValueError(f"unrecognized which {which!r}: expected 'working' or 'protection'")
         svc = model.get_service(service_id)
-        warnings: list[str] = []
-
-        # 2a: IP-overload check on the new path's links, against the
-        # post-reroute offered load (offered_load_per_link reads the model
-        # we just mutated). Leg-aware: offered_load_per_link sums ONLY
-        # working_path demand (never protection_path -- see its docstring),
-        # so a which="protection" reroute is checked against
-        # working + reserved_capacity_per_link instead, mirroring
-        # validate.py's _protection_oversubscription_findings (including its
-        # reserved>0 gate, so a link with no genuine reservation collapses to
-        # the plain overload case rather than double-reporting under a
-        # different name).
-        load = _offered_load_per_link(model)
-        reserved = _reserved_capacity_per_link(model) if which == "protection" else None
-        for ip_id in ip_path:
-            offered = load.get(ip_id)
-            if offered is None:
-                continue  # dangling ip_id somehow not in the link table; nothing to check
-            try:
-                cap = model.ip_link_capacity_gbps(ip_id)
-            except KeyError:
-                continue  # link no longer present; nothing to check
-            except LookupError:
-                warnings.append(
-                    f"IP link {ip_id!r}: derived capacity is unknown (no QoT "
-                    f"recorded yet for its bound lightpath) -- offered load "
-                    f"{offered:.3f} Gbps cannot be checked against capacity "
-                    f"until the next recompute."
-                )
-                continue
-            res = reserved.get(ip_id, 0.0) if reserved is not None else 0.0
-            committed = offered + res
-            if res > 0 and committed > cap:
-                warnings.append(
-                    f"IP link {ip_id!r} is protection-reservation "
-                    f"oversubscribed on the new protection path: working "
-                    f"load {offered:.3f} Gbps + reserved protection "
-                    f"{res:.3f} Gbps = {committed:.3f} Gbps > derived "
-                    f"capacity {cap:.3f} Gbps."
-                )
-            elif offered > cap:
-                warnings.append(
-                    f"IP link {ip_id!r} is oversubscribed on the new {which} "
-                    f"path: offered load {offered:.3f} Gbps > derived "
-                    f"capacity {cap:.3f} Gbps."
-                )
-
-        # 2b: disjointness re-check, only once both legs are set.
-        if svc.working_path and svc.protection_path:
-            endpoints = (model.get_router(svc.src_router).site,
-                        model.get_router(svc.dst_router).site)
-            a = _service_oms_sequence(model, svc.working_path)
-            b = _service_oms_sequence(model, svc.protection_path)
-            result = _check_disjointness(model, a, b, basis="physical", level="link",
-                                         endpoints_a=endpoints, endpoints_b=endpoints)
-            if not result.disjoint:
-                warnings.append(
-                    f"service {svc.id!r}: working and protection paths are no "
-                    f"longer disjoint under basis=physical/level=link after "
-                    f"this reroute -- shared_assets={list(result.shared_assets)}, "
-                    f"shared_groups={list(result.shared_groups)}."
-                )
-
+        warnings = (_reroute_overload_warnings(model, ip_path, which)
+                    + _lost_disjointness_warnings(model, svc))
         return {"service_id": svc.id, key: list(getattr(svc, key)), "warnings": warnings}
 
     @app.tool()
@@ -429,8 +552,7 @@ def build_app(*, model: NetworkModel | None = None,
         rg = snapshots.current().define_risk_group(
             rg_id=rg_id, asset_ids=tuple(asset_ids), metadata=metadata or {},
         )
-        return {"id": rg.id, "asset_ids": list(rg.asset_ids),
-                "metadata": dict(rg.metadata)}
+        return _risk_group_dict(rg)
 
     @app.tool()
     def list_risk_groups() -> list[dict]:
@@ -440,15 +562,13 @@ def build_app(*, model: NetworkModel | None = None,
     @app.tool()
     def get_risk_group(rg_id: str) -> dict:
         """Return a single risk group by id."""
-        rg = snapshots.current().get_risk_group(rg_id)
-        return {"id": rg.id, "asset_ids": list(rg.asset_ids),
-                "metadata": dict(rg.metadata)}
+        return _risk_group_dict(snapshots.current().get_risk_group(rg_id))
 
     @app.tool()
     def get_exposure(service_id: str, risk_group_id: str) -> dict:
         """Intersect a service's working and protection asset footprints with a risk group.
         both_intersect=True signals the design-time-disjoint-but-now-correlated case."""
-        res = compute_exposure(snapshots.current(), service_id, risk_group_id)
+        res = _compute_exposure(snapshots.current(), service_id, risk_group_id)
         return {
             "service_id": res.service_id,
             "risk_group_id": res.risk_group_id,
@@ -469,12 +589,7 @@ def build_app(*, model: NetworkModel | None = None,
         search graph, on top of any explicit `constraints["avoid"]` — a route
         this tool would have returned before the failure may no longer appear."""
         if k < 1:
-            # Task-8-fix reviewer's Minor #3: k=0 falls through the solver's
-            # `if emitted >= k: return` on its very first check, yielding an
-            # empty path tuple -- which compute_paths then reports as typed
-            # NO_SOLUTION. That status means "no route exists," which is false
-            # when k=0 simply asked for none; guard the nonsensical input at
-            # the tool boundary instead of overloading NO_SOLUTION's meaning.
+            # The solver would answer "no_solution", which means no route exists.
             return {"error": "k must be >= 1", "k": k}
         res = _compute_paths(snapshots.current(), src, dst, k, constraints)
         return routing_result_dict(res)
@@ -616,7 +731,7 @@ def build_app(*, model: NetworkModel | None = None,
         """Physics-free screening: lightpaths whose current margin is within
         threshold_db of zero (margin_db <= threshold_db), sorted ascending.
         Models no degradation; makes no causal claim. Read-only."""
-        rows = _margin_sweep(snapshots.current(), threshold_db)
+        rows = _margin_threshold_sweep(snapshots.current(), threshold_db)
         return margin_sweep_dict(rows)
 
     @app.tool()
@@ -669,7 +784,7 @@ def build_app(*, model: NetworkModel | None = None,
         res = _whatif_sensitivity(
             model_a, model_b, store=results,
             oms_sequence=tuple(oms_sequence), direction=Direction(direction),
-            mode_id=mode_id, loading=_single_path_loading_from(loading_channels),
+            mode_id=mode_id, loading=_single_path_loading(loading_channels),
         )
         return sensitivity_result_dict(res)
 
@@ -708,198 +823,13 @@ def build_app(*, model: NetworkModel | None = None,
         baseline="standing" reports findings already present before the plan
         under pre_existing and does not fail on them."""
         try:
-            parsed = plan_from_dict(plan)
             report = _validate_plan(
-                snapshots.current(), parsed, store=results,
+                snapshots.current(), _plan_from_dict(plan), store=results,
                 basis=basis, level=level, dropped_tolerance_gbps=dropped_tolerance_gbps,
                 baseline=baseline)
-        except PlanError as exc:
-            return {
-                "ok": False, "num_states": 0,
-                "violations": [{"type": "invalid_plan", "state_index": 0,
-                                "asset_id": None, "transient": False,
-                                "message": str(exc)}],
-            }
         except Exception as exc:
-            # NOT a PlanError: plan_from_dict/validate_plan raised something
-            # neither anticipates -- an internal bug, not a malformed plan.
-            # Still typed, still never raises (CLAUDE.md), but the message
-            # says so instead of implying the caller's plan is at fault.
-            return {
-                "ok": False, "num_states": 0,
-                "violations": [{"type": "invalid_plan", "state_index": 0,
-                                "asset_id": None, "transient": False,
-                                "message": f"unexpected internal error (not a "
-                                           f"plan-structure problem): {exc}"}],
-            }
+            return _invalid_plan_report(exc)
         return validation_report_dict(report)
-
-    def _occupied_slot_error(
-        model, oms_sequence: tuple, center_freq_hz: float,
-    ) -> dict | None:
-        """Reject a genuine spectrum clash BEFORE mutation. Mirrors
-        validate.py's _spectrum_clash_findings occupancy-detection pattern
-        (per-OMS occupancy built by skipping off-grid carriers, since a
-        read-path scan over pre-existing lightpaths must never raise on an
-        unrelated off-grid entry) rather than calling build_spectrum_state
-        directly (which raises on the first off-grid carrier it meets,
-        including ones with nothing to do with this request).
-
-        `grid.slot_of(center_freq_hz)` for the REQUESTED frequency IS caught:
-        an off-grid request returns a typed `off_grid_frequency` error dict
-        (unmutated model) instead of a raw ValueError escaping the tool. This
-        is a deliberate, disclosed change from before this check existed,
-        when the live server built its model with grid=None so an off-grid
-        `center_freq_hz` silently succeeded (network.py's on-grid check never
-        fired). Returns a typed error dict (unmutated model) or None when the
-        slot is free on every OMS in `oms_sequence`."""
-        grid = SpectrumGrid.default()
-        try:
-            slot = grid.slot_of(center_freq_hz)
-        except ValueError as exc:
-            return {
-                "error": "off_grid_frequency",
-                "detail": str(exc),
-                "center_freq_hz": center_freq_hz,
-            }
-        occ: dict[str, list[str]] = {}
-        for lp in model.list_lightpaths():
-            try:
-                lp_slot = grid.slot_of(lp.center_freq_hz)
-            except ValueError:
-                continue
-            if lp_slot != slot:
-                continue
-            for oms_id in lp.oms_sequence:
-                occ.setdefault(oms_id, []).append(lp.id)
-        clashes = {oms_id: sorted(occ[oms_id]) for oms_id in oms_sequence if oms_id in occ}
-        if not clashes:
-            return None
-        return {
-            "error": "spectrum_clash",
-            "detail": (
-                f"center_freq_hz {center_freq_hz:.6e} Hz (slot {slot}) is already "
-                f"occupied on OMS {sorted(clashes)} by existing lightpath(s); "
-                f"retune to a free slot on those OMS or choose a different path."
-            ),
-            "slot": slot,
-            "center_freq_hz": center_freq_hz,
-            "oms_clashes": [{"oms_id": oms_id, "lightpaths": lps}
-                            for oms_id, lps in sorted(clashes.items())],
-        }
-
-    # A single-op tool's own violations (this lightpath's own margin going
-    # negative from provision/set_modulation_format; the traffic THIS teardown
-    # directly drops) are the expected, often-intended consequence of the very
-    # thing the caller asked for -- already surfaced via _qot_diagnostics'
-    # mode_feasible/warnings and teardown_lightpath's affected_services, not
-    # grounds to refuse the call outright (a caller must still be ABLE to
-    # provision a currently-infeasible lightpath, or tear down an in-use
-    # unprotected one -- that IS what "tear down" means). What SHOULD refuse
-    # the call is unintended collateral damage to something ELSE: a different
-    # service's protection disjointness collapsing, an unrelated IP link
-    # overloading, protection becoming non-viable, a spectrum clash, or a
-    # structurally invalid resulting plan.
-    _BLOCKING_VIOLATION_TYPES = frozenset({
-        "disjointness_collapse", "ip_link_overload", "protection_oversubscribed",
-        "protection_not_viable", "spectrum_clash", "invalid_plan",
-    })
-
-    def _reject_if_invalid(model, op, *, own_ip_links: frozenset = frozenset()) -> dict | None:
-        """Replay `op` as a one-op plan on a clone and return the typed
-        validation report (same shape the standalone `validate_plan` tool
-        returns) iff it finds a BLOCKING violation (_BLOCKING_VIOLATION_TYPES);
-        None iff clean of those (mode_infeasible/dropped_traffic alone do not
-        block -- see the comment above). This is what makes provision_
-        lightpath/teardown_lightpath/set_modulation_format "gated" mutations in
-        the sense CLAUDE.md's tool-surface section already lists them under,
-        rather than a bare apply_op with no safety net for collateral damage
-        to assets the caller wasn't touching on purpose.
-
-        `own_ip_links`: IP link ids directly bound to the lightpath THIS op
-        acts on. An IP_LINK_OVERLOAD naming one of these is the same kind of
-        direct, expected consequence mode_infeasible already gets a pass on --
-        capacity is derived from mode (capacity = f(mode)), so shrinking a
-        lightpath's own mode overloading its OWN bound link is just that same
-        margin-driven capacity drop, measured one layer up. It is EXCLUDED
-        from blocking. An IP_LINK_OVERLOAD naming any OTHER link id -- e.g. a
-        different lightpath's link, pushed over from NLI added by a new
-        co-propagating channel -- still blocks; the caller had no way to see
-        that coming, unlike the direct consequence on its own link.
-
-        Cost-viable because of the model-clone-reuses-parent's-GNPy-network
-        fix (see synthesize.py's fingerprint-keyed _NETWORK_CACHE) plus
-        recompute_qot_under_loading's only_missing scoping -- both make this
-        check ~15ms on a real-sized network rather than scaling with total
-        lightpath count. Never raises: mirrors the standalone validate_plan
-        tool's own belt-and-suspenders try/except around an unexpected
-        internal error."""
-        try:
-            report = _validate_plan(model, Plan(ops=(op,)), store=results)
-        except PlanError as exc:  # unreachable in practice today -- validate_plan converts PlanError to an invalid_plan violation itself; kept for shape parity with the other two call sites below, which do have a live PlanError source (plan_from_dict).
-            return {"ok": False, "num_states": 0,
-                    "violations": [{"type": "invalid_plan", "state_index": 0,
-                                    "asset_id": None, "transient": False,
-                                    "message": str(exc)}]}
-        except Exception as exc:
-            # NOT a PlanError: an internal bug, not a malformed plan -- see
-            # the standalone validate_plan tool's identical split above.
-            return {"ok": False, "num_states": 0,
-                    "violations": [{"type": "invalid_plan", "state_index": 0,
-                                    "asset_id": None, "transient": False,
-                                    "message": f"unexpected internal error (not a "
-                                               f"plan-structure problem): {exc}"}]}
-
-        def _blocks(v) -> bool:
-            if v.type.value not in _BLOCKING_VIOLATION_TYPES:
-                return False
-            if v.type.value == "ip_link_overload" and v.asset_id in own_ip_links:
-                return False
-            return True
-
-        if not any(_blocks(v) for v in report.violations):
-            return None
-        return validation_report_dict(report)
-
-    def _qot_diagnostics(model, lightpath_id: str) -> dict:
-        """Read back the just-(re)computed QoT for a mutated lightpath and
-        report gsnr_db/osnr_db/margin_db/mode_feasible plus an actionable
-        `warnings` list (always present, even when empty) -- the derived-
-        capacity consequence spelled out for the agent, not a bare bool.
-        `_safe_float` sanitizes -inf/NaN (the failed-asset margin sentinel,
-        no-noise GSNR, etc.) so the response stays valid JSON."""
-        try:
-            st = model.get_qot_state(lightpath_id)
-        except LookupError:
-            return {
-                "gsnr_db": None, "osnr_db": None, "margin_db": None,
-                "mode_feasible": None,
-                "warnings": [
-                    f"lightpath {lightpath_id!r}: QoT could not be determined "
-                    f"(recompute failed or found nothing to seed); derived "
-                    f"capacity for any IP link bound to this lightpath reads "
-                    f"as unknown until the next successful recompute."
-                ],
-            }
-        warnings: list[str] = []
-        if not st.mode_feasible:
-            links = sorted(model.ip_links_for_lightpath(lightpath_id))
-            link_note = (f"bound IP link(s) {links} now derive capacity 0 Gbps"
-                        if links else
-                        "no IP link is currently bound to this lightpath")
-            warnings.append(
-                f"lightpath {lightpath_id!r}: margin_db={st.margin_db:.3f} < 0 "
-                f"(delivered GSNR is below the mode's required threshold); "
-                f"{link_note} as a direct consequence of the margin-"
-                f"feasibility gate (capacity = f(mode) only when margin >= 0)."
-            )
-        return {
-            "gsnr_db": _safe_float(st.gsnr_db),
-            "osnr_db": _safe_float(st.osnr_db),
-            "margin_db": _safe_float(st.margin_db),
-            "mode_feasible": st.mode_feasible,
-            "warnings": warnings,
-        }
 
     @app.tool()
     def provision_lightpath(lightpath: dict, ip_link: dict | None = None) -> dict:
@@ -923,31 +853,21 @@ def build_app(*, model: NetworkModel | None = None,
         if clash is not None:
             return clash
         op = ProvisionLightpath(
-            lightpath=_Lightpath(
+            lightpath=Lightpath(
                 id=lightpath["id"], oms_sequence=oms_sequence,
                 mode_id=lightpath["mode_id"], center_freq_hz=center_freq_hz),
-            ip_link=None if ip_link is None else _IPLink(
+            ip_link=None if ip_link is None else IPLink(
                 id=ip_link["id"], a_router=ip_link["a_router"],
                 z_router=ip_link["z_router"], lightpath_id=lightpath["id"]))
         rejection = _reject_if_invalid(
-            model, op,
+            model, op, results,
             own_ip_links=frozenset({op.ip_link.id}) if op.ip_link else frozenset())
         if rejection is not None:
             return rejection
-        apply_op(model, op)
-        # Seed QoT for the freshly-lit lightpath so derived-capacity reads
-        # (ip_link_capacity_gbps, _residual_gbps) report a real value instead
-        # of the "unseeded" state -- the live twin of what commit_plan already
-        # does on its live-commit path. Best-effort: a recompute failure must
-        # not un-report the successful provision.
-        try:
-            _recompute_if_possible(snapshots.current(), results)
-        except Exception:
-            pass
-        out = {"lightpath_id": op.lightpath.id,
-               "ip_link_id": op.ip_link.id if op.ip_link else None}
-        out.update(_qot_diagnostics(snapshots.current(), op.lightpath.id))
-        return out
+        _apply_op(model, op)
+        return {"lightpath_id": op.lightpath.id,
+                "ip_link_id": op.ip_link.id if op.ip_link else None,
+                **_recompute_and_report_qot(model, results, op.lightpath.id)}
 
     @app.tool()
     def teardown_lightpath(lightpath_id: str) -> dict:
@@ -966,30 +886,25 @@ def build_app(*, model: NetworkModel | None = None,
         current model on success — branch first to explore."""
         model = snapshots.current()
         try:
-            ip_link_ids = set(model.ip_links_for_lightpath(lightpath_id))
+            ip_link_ids = frozenset(model.ip_links_for_lightpath(lightpath_id))
         except KeyError:
-            ip_link_ids = None  # unknown lightpath; the pre-apply validation replay below reports it as a typed invalid_plan rejection (apply_op is never reached)
+            ip_link_ids, affected_ids = frozenset(), ()  # unknown: rejected below as invalid_plan
+        else:
+            affected_ids = _affected_services(model, lightpath_id)
         affected_services: list[dict] = []
-        if ip_link_ids is not None:
-            for svc_id in _affected_services(model, lightpath_id):
-                svc = model.get_service(svc_id)
-                legs = []
-                if ip_link_ids & set(svc.working_path):
-                    legs.append("working")
-                if ip_link_ids & set(svc.protection_path):
-                    legs.append("protection")
-                affected_services.append({
-                    "service_id": svc.id,
-                    "demand_gbps": svc.demand_gbps,
-                    "legs": legs,
-                })
+        for svc_id in affected_ids:
+            svc = model.get_service(svc_id)
+            legs = [leg for leg, path in (("working", svc.working_path),
+                                          ("protection", svc.protection_path))
+                    if ip_link_ids & set(path)]
+            affected_services.append(
+                {"service_id": svc.id, "demand_gbps": svc.demand_gbps, "legs": legs})
         op = TeardownLightpath(lightpath_id=lightpath_id)
-        rejection = _reject_if_invalid(
-            model, op, own_ip_links=frozenset(ip_link_ids or ()))
+        rejection = _reject_if_invalid(model, op, results, own_ip_links=ip_link_ids)
         if rejection is not None:
             rejection["affected_services"] = affected_services
             return rejection
-        apply_op(model, op)
+        _apply_op(model, op)
         return {"torn_down": lightpath_id, "affected_services": affected_services}
 
     @app.tool()
@@ -1011,23 +926,13 @@ def build_app(*, model: NetworkModel | None = None,
         try:
             own_ip_links = frozenset(model.ip_links_for_lightpath(lightpath_id))
         except KeyError:
-            own_ip_links = frozenset()  # unknown lightpath; the pre-apply validation replay below reports it as a typed invalid_plan rejection (apply_op is never reached)
-        rejection = _reject_if_invalid(model, op, own_ip_links=own_ip_links)
+            own_ip_links = frozenset()  # unknown lightpath: rejected below as invalid_plan
+        rejection = _reject_if_invalid(model, op, results, own_ip_links=own_ip_links)
         if rejection is not None:
             return rejection
-        apply_op(model, op)
-        # Best-effort recompute, same pattern as provision_lightpath: the mode
-        # change wiped this lightpath's QoT (network.set_lightpath_mode's
-        # S1-7 clear), so re-seed it here rather than leaving derived
-        # capacity reporting "unknown" until some later, unrelated call
-        # happens to recompute.
-        try:
-            _recompute_if_possible(snapshots.current(), results)
-        except Exception:
-            pass
-        out = {"lightpath_id": lightpath_id, "mode_id": mode_id}
-        out.update(_qot_diagnostics(snapshots.current(), lightpath_id))
-        return out
+        _apply_op(model, op)
+        return {"lightpath_id": lightpath_id, "mode_id": mode_id,
+                **_recompute_and_report_qot(model, results, lightpath_id)}
 
     @app.tool()
     def commit_plan(
@@ -1043,18 +948,12 @@ def build_app(*, model: NetworkModel | None = None,
         baseline="standing" reports findings already present before the plan
         under pre_existing and does not fail on them."""
         try:
-            parsed = plan_from_dict(plan)
-        except PlanError as exc:
-            return commit_result_dict(_CommitResult(
-                status="rejected", dry_run=dry_run, applied_ops=0, failed_ops=0,
-                intended_snapshot_id=None, validation=None,
-                diff={"error": str(exc)}))
+            parsed = _plan_from_dict(plan)
         except Exception as exc:
-            return commit_result_dict(_CommitResult(
+            return commit_result_dict(CommitResult(
                 status="rejected", dry_run=dry_run, applied_ops=0, failed_ops=0,
                 intended_snapshot_id=None, validation=None,
-                diff={"error": f"unexpected internal error (not a "
-                                f"plan-structure problem): {exc}"}))
+                diff={"error": _plan_error_message(exc)}))
         result = _commit_plan(
             snapshots, parsed, store_results=results,
             dry_run=dry_run, confirm=confirm, basis=basis, level=level,
@@ -1102,16 +1001,8 @@ def build_app(*, model: NetworkModel | None = None,
 
 
 def main() -> None:
-    """Entry-point for running the MCP server (stdio transport). With
-    --topology, seeds the model from a topology JSON file; adding --state also
-    applies an operating-state file built by `multilayer-optical-network-build`
-    (see state_file.load_model_from_state_file). Without either, starts with
-    the empty NetworkModel as before."""
-    import argparse
-
-    from multilayer_optical_network.state_file import StateFileError, load_model_from_state_file
-    from multilayer_optical_network.topology_loader import load_model_from_topology_file
-
+    """Run the server over stdio. --topology loads a topology file, --state adds an
+    operating state built offline on top of it; with neither, the network is empty."""
     parser = argparse.ArgumentParser(prog="multilayer-optical-mcp")
     parser.add_argument(
         "--topology", type=str, default=None,
@@ -1136,8 +1027,7 @@ def main() -> None:
             else:
                 model = load_model_from_topology_file(args.topology, modes=modes)
         except StateFileError as exc:
-            # Structured, actionable message (both fingerprints/paths -- see
-            # StateFileError's docstring) instead of a raw traceback: this is
-            # the realistic failure mode (topology rebuilt, state file not).
+            # The usual cause is a topology rebuilt after the state file. The
+            # message names both files; a traceback would bury it.
             parser.error(str(exc))
     build_app(model=model).run()
