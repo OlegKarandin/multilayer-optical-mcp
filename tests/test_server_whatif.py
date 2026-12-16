@@ -71,16 +71,18 @@ def test_inject_failure_takes_the_return_fiber_and_site_names_too(triangle_app):
 
 def test_inject_failure_refuses_an_unknown_name(triangle_app):
     light(triangle_app, "lpAB", oms=("omsAB",), ends=("rA", "rB"))
-    with pytest.raises(KeyError, match="unknown"):
-        call_tool(triangle_app, "inject_failure", asset_ids=["f_omsAB", "unknown"])
+    out = call_tool(triangle_app, "inject_failure", asset_ids=["f_omsAB", "unknown"])
+    assert out == {"error": "unknown_name", "kind": "asset", "names": ["unknown"]}
     assert current(triangle_app).failed_assets() == frozenset()
 
 
 def test_a_refused_degradation_changes_nothing(span_app):
     light(span_app, "lp1")
-    for deltas in ({"nf_delta": 1.0, "loss_delta": 1.0}, {"nf_delta": -20.0}):
-        with pytest.raises((KeyError, ValueError)):
-            call_tool(span_app, "inject_degradation", asset_id="pre_omsAB", **deltas)
+    both = call_tool(span_app, "inject_degradation", asset_id="pre_omsAB",
+                     nf_delta=1.0, loss_delta=1.0)
+    assert both["kind"] == "fiber"                  # an amplifier takes no loss_delta
+    with pytest.raises(ValueError, match="below 0"):
+        call_tool(span_app, "inject_degradation", asset_id="pre_omsAB", nf_delta=-20.0)
     assert current(span_app).get_amplifier("pre_omsAB").nf_db == 5.5
     assert current(span_app).get_qot_state("lp1").mode_feasible
 

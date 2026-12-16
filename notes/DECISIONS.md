@@ -11,8 +11,10 @@ still in the simulator's git history (its notes say how to read them)._
   (commit `4a53150`). It replaces "stay on v0.2.3" of the same day. Why: the benchmark's saved networks and results
   belong to v0.2.3, the fixes are wanted here. Source: user; the pinned commit is Claude's choice, it is what the
   benchmark's GitHub tests installed.
-- 2026-12-16 — Every tool will return an error record for an unknown name instead of raising, but only when work on the
-  client resumes, because the client sees the change. Source: user.
+- 2026-12-16 — Every tool returns an error record for an unknown name instead of raising, from simulator v0.3.0 on (first
+  planned for when work on the client resumes). Why: the client is pinned to the older server, so it does not see the
+  change. It includes tools that answered a typo as if it were harmless, such as `get_affected_services`. Source: user;
+  the last part is Claude's reading of "every".
 - 2026-12-16 — `master` no longer requires signed commits. Why: local commits are unsigned, so every push had to bypass
   the rule. Source: user.
 - 2026-12-16 — A plan is rejected if any step on the way breaks something, even if the end state is fine. Why: it

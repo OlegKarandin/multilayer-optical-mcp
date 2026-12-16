@@ -41,9 +41,12 @@ typed result.
   `validate_plan` call is required or remembered.
 - **Return structured data, never prose.** Violations, drift and solver status
   (`solution` / `partial` / `no_solution`) are typed fields. An infeasible
-  request is a `no_solution` result, not an exception. An unknown name is not yet
-  uniform: some tools return `{"error": ...}`, others raise (`get_exposure`,
-  `get_risk_group`, `route_service`, `inject_degradation`, `reroute_service`, ...).
+  request is a `no_solution` result, not an exception.
+- **An unknown name gets an error record:** `{"error": "unknown_name", "kind", "names"}`. A tool
+  that takes names calls the `_check_...` helpers first; they raise `_BadInput`, and the `tool`
+  wrapper turns only that into the record. Any other exception is a bug and still raises. Plans
+  and single changes report it as an `invalid_plan` violation. Add a row to
+  `tests/test_server_unknown_names.py` for every new argument that is a name.
 - **No `set_capacity`.** IP capacity is derived from the transceiver mode, and
   zero when margin is negative. `set_modulation_format` is how capacity changes.
 - **Margin is an output.** What-if injects impairments
@@ -87,9 +90,9 @@ operating state built offline by the simulator's
 - **Design margin is invisible.** Margins are 0.5 dB lower than GSNR minus the
   `required_gsnr_db` that `get_transceiver_modes` shows. Only `mode_infeasible`
   violations name it (`design_margin_db`).
-- **Simulator v0.3.0 is stricter than v0.2.3.** Unknown names in `inject_failure`, unknown keys or
-  groups in `avoid` and `constraints`, unknown levels and unknown plan keys are refused, where they
-  were ignored. `inject_failure` takes a site name as its ROADM.
+- **Simulator v0.3.0 is stricter than v0.2.3.** Unknown keys or groups in `avoid` and `constraints`,
+  unknown levels and unknown plan keys are refused, where they were ignored. `inject_failure` takes
+  a site name as its ROADM.
 - **Each direction of an IP link has the full capacity,** and a lightpath occupies its channel both
   ways. Code here that adds up load or looks for a free channel must count per direction
   (`offered_load_per_direction`) and on the return lines (`two_way_lines`).

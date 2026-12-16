@@ -15,7 +15,8 @@ def test_compute_paths_returns_both_routes(two_route_app):
 
 
 def test_compute_paths_no_solution(two_route_app):
-    out = call_tool(two_route_app, "compute_paths", src="A", dst="nowhere", k=2)
+    out = call_tool(two_route_app, "compute_paths", src="A", dst="B", k=2,
+                    constraints={"avoid": {"assets": ["fiber-north", "fiber-south"]}})
     assert out["status"] == "no_solution"
     assert out["paths"] == []
 
@@ -67,7 +68,7 @@ def test_compute_disjoint_paths_passes_the_avoid_constraint(two_route_app):
 @pytest.mark.parametrize("avoid", [{"asset": ["fiber-north"]}, {"srlgs": ["srlg-poel"]}])
 def test_an_avoid_that_cannot_be_read_is_refused(two_route_app, avoid):
     """Ignored, a typo would return the very route to avoid."""
-    with pytest.raises(ValueError, match="avoid"):
-        call_tool(two_route_app, "compute_paths", src="A", dst="B", constraints={"avoid": avoid})
-    with pytest.raises(ValueError, match="avoid"):
-        call_tool(two_route_app, "route_service", service_id="svc1", avoid=avoid)
+    for out in (
+        call_tool(two_route_app, "compute_paths", src="A", dst="B", constraints={"avoid": avoid}),
+        call_tool(two_route_app, "route_service", service_id="svc1", avoid=avoid)):
+        assert out["error"] == "invalid_constraints"

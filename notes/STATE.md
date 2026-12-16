@@ -17,20 +17,19 @@ multilayer-optical-network       simulator (local folder: multilayer-optical-mcp
 ## Now
 - Branch `simulator-0.3.0`, not merged: the server on simulator v0.3.0. Load and overload warnings are per direction, a
   channel counts as taken on the return lines too, and the check of single changes uses the simulator's own comparison
-  with older damage. Tool descriptions follow the new behaviour.
+  with older damage. Every tool answers an unknown name with an error record. Tool descriptions follow.
 - `master` is still on v0.2.3.
 
 ## Next
 1. When the tag v0.3.0 is on GitHub: create the conda env `multilayer-optical-mcp-server`, install, run all tests.
 2. Push, but only after the storm benchmark's pin is on GitHub: its tests install this repository.
-3. Error records for an unknown name instead of raising; planned for when work on the client resumes.
-4. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
+3. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
 
 ## Waiting for the user
-1. Error records for unknown names now? The reason to wait was that the client would see the change; it is pinned now.
+Nothing.
 
 ## How to run and check
-- Tests: `conda run -n multilayer-optical-mcp-server python -m pytest tests/`: 111 passed, 1 skipped, 20 s (measured
+- Tests: `conda run -n multilayer-optical-mcp-server python -m pytest tests/`: 148 passed, 1 skipped, 25 s (measured
   2026-12-16 against the simulator's checkout, before its release). They test this checkout.
 - The skipped one builds a network with real GNPy: set `OPTICAL_NET_RUN_GNPY_E2E=1` (passed 2026-12-16). GitHub never
   runs it, so run it after every change of simulator version.

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
+from collections.abc import Container, Iterable
 from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
@@ -34,7 +35,9 @@ from multilayer_optical_network.model.assets import Direction, Lightpath
 from multilayer_optical_network.model.commit import (
     CommitResult, commit_plan as _commit_plan, reconcile as _reconcile,
 )
-from multilayer_optical_network.model.exposure import compute_exposure as _compute_exposure
+from multilayer_optical_network.model.exposure import (
+    BASES, LEVELS, compute_exposure as _compute_exposure,
+)
 from multilayer_optical_network.model.ip_assets import IPLink, Service
 from multilayer_optical_network.model.ip_routing import (
     affected_services as _affected_services,
@@ -59,6 +62,7 @@ from multilayer_optical_network.model.restoration import compute_restoration as 
 from multilayer_optical_network.model.route_service import route_service as _route_service
 from multilayer_optical_network.model.snapshots import SnapshotStore
 from multilayer_optical_network.model.solvers import (
+    check_constraints as _check_constraints,
     check_disjointness as _check_disjointness,
     compute_disjoint_paths as _compute_disjoint_paths,
     compute_paths as _compute_paths,
@@ -123,9 +127,9 @@ def _single_path_loading(channels: list[dict]) -> LoadingState:
 # --------------------------------------------------- errors and small serializers
 
 def _plan_error_message(exc: Exception) -> str:
-    """A PlanError describes the caller's plan. Anything else is a bug on our
+    """A PlanError or _BadInput describes the caller's request. Anything else is a bug on our
     side, and the message must not blame the plan for it."""
-    if isinstance(exc, PlanError):
+    if isinstance(exc, (PlanError, _BadInput)):
         return str(exc)
     return f"unexpected internal error (not a plan-structure problem): {exc}"
 
@@ -160,6 +164,79 @@ def _unknown_asset_ids(model: NetworkModel, asset_ids: list[str]) -> list[str]:
     for oms in model.list_oms():
         known.update((oms.id, *oms.elements))  # fibers, amplifiers and ROADMs
     return [a for a in asset_ids if a not in known and not model.has_roadm(a)]
+
+
+_BASELINES = ("absolute", "standing")
+
+
+class _BadInput(Exception):
+    """The caller named something that does not exist. A tool answers with `record`
+    instead of raising; any other exception is a bug and still raises."""
+
+    def __init__(self, message: str, **record) -> None:
+        super().__init__(message)
+        self.record = record
+
+
+def _check(kind: str, names: Iterable[str], known: Container[str]) -> None:
+    """Raise _BadInput for the names of this kind that are not known."""
+    unknown = [name for name in dict.fromkeys(names) if name not in known]
+    if unknown:
+        raise _BadInput(f"unknown {kind}: {unknown}",
+                        error="unknown_name", kind=kind, names=unknown)
+
+
+def _check_service(model: NetworkModel, service_id: str) -> None:
+    _check("service", [service_id], {s.id for s in model.list_services()})
+
+
+def _check_risk_group(model: NetworkModel, rg_id: str) -> None:
+    _check("risk group", [rg_id], {g.id for g in model.list_risk_groups()})
+
+
+def _check_sites(model: NetworkModel, *sites: str) -> None:
+    _check("site", sites, {site for oms in model.list_oms()
+                           for site in (oms.src_node_id, oms.dst_node_id)})
+
+
+def _check_oms(model: NetworkModel, oms_ids: Iterable[str]) -> None:
+    _check("OMS", oms_ids, {oms.id for oms in model.list_oms()})
+
+
+def _check_modes(model: NetworkModel, mode_ids: Iterable[str]) -> None:
+    _check("mode", mode_ids, {m.id for m in model.modes.list()})
+
+
+def _check_assets(model: NetworkModel, asset_ids: Iterable[str]) -> None:
+    asset_ids = list(asset_ids)
+    unknown = set(_unknown_asset_ids(model, asset_ids))
+    _check("asset", asset_ids, set(asset_ids) - unknown)
+
+
+def _check_basis_and_level(basis: str, level: str) -> None:
+    _check("basis", [basis], BASES)
+    _check("level", [level], LEVELS)
+
+
+def _check_channel(model: NetworkModel, oms_sequence: list[str], direction: str,
+                   mode_id: str, loading_channels: list[dict]) -> None:
+    _check_oms(model, oms_sequence)
+    _check("direction", [direction], [d.value for d in Direction])
+    _check_modes(model, [mode_id, *(c["mode_id"] for c in loading_channels)])
+
+
+def _check_rules(model: NetworkModel, constraints: dict | None) -> None:
+    """`constraints`, with the `avoid` in it, as the simulator will read them."""
+    try:
+        _check_constraints(model, constraints)
+    except ValueError as exc:
+        raise _BadInput(str(exc), error="invalid_constraints", detail=str(exc)) from exc
+
+
+def _check_demands(model: NetworkModel, demands: list[dict]) -> None:
+    _check_sites(model, *(d[end] for d in demands for end in ("src", "dst")))
+    for d in demands:
+        _check_rules(model, d.get("constraints"))
 
 
 # ---------------------------- checks and reports for the single-change tools
@@ -358,11 +435,18 @@ def _lost_disjointness_warnings(model: NetworkModel, svc: Service) -> list[str]:
 
 # ------------------------------------------------------------------------- tools
 
+_INSTRUCTIONS = (
+    'A name the network does not have is answered with {"error": "unknown_name", '
+    '"kind": what it should have been, "names": [...]}, and nothing is changed. '
+    "validate_plan and the tools that change one lightpath report it as an invalid_plan "
+    "violation instead.")
+
+
 def build_app(*, model: NetworkModel | None = None,
               snapshots: SnapshotStore | None = None,
               results: QoTResultStore | None = None) -> MCPServer:
     """Build the server. `app._snapshots` exposes the snapshot store to the tests."""
-    app = MCPServer("multilayer-optical-mcp")
+    app = MCPServer("multilayer-optical-mcp", instructions=_INSTRUCTIONS)
     modes = default_modes()
     if snapshots is None:
         snapshots = SnapshotStore(initial=model or NetworkModel(modes=modes),
@@ -380,11 +464,15 @@ def build_app(*, model: NetworkModel | None = None,
     lock = threading.Lock()
 
     def tool(fn):
-        """Register `fn` as a tool that runs alone."""
+        """Register `fn` as a tool that runs alone and answers a name that does not
+        exist with an error record."""
         @wraps(fn)
         def run_alone(*args, **kwargs):
             with lock:
-                return fn(*args, **kwargs)
+                try:
+                    return fn(*args, **kwargs)
+                except _BadInput as exc:
+                    return exc.record
         return app.tool()(run_alone)
 
     @tool
@@ -459,6 +547,7 @@ def build_app(*, model: NetworkModel | None = None,
         mode_id: the mode that channel is judged in.
         direction: "forward" or "backward".
         """
+        _check_channel(snapshots.current(), oms_sequence, direction, mode_id, loading_channels)
         state, rid = _compute_qot(
             model=snapshots.current(),
             store=results,
@@ -493,6 +582,7 @@ def build_app(*, model: NetworkModel | None = None,
         another path (use compute_qot on that path). Any other channel is assumed
         to disturb every lightpath; those frequencies are listed under
         "_broadcast_to_all_lightpaths_hz"."""
+        _check_modes(snapshots.current(), (c["mode_id"] for c in loading_channels))
         loading = _network_loading(loading_channels)
         model = snapshots.current().clone()  # the simulator writes its answer on the model
         out = _recompute_qot_under_loading(model=model, store=results, loading=loading)
@@ -565,6 +655,7 @@ def build_app(*, model: NetworkModel | None = None,
     def get_affected_services(asset_id: str) -> dict:
         """Reverse lookup: services whose working or protection path crosses
         asset_id (IP link, lightpath, OMS, or fiber/amp/roadm uid)."""
+        _check_assets(snapshots.current(), [asset_id])
         return affected_services_dict(snapshots.current(), asset_id)
 
     @tool
@@ -585,7 +676,7 @@ def build_app(*, model: NetworkModel | None = None,
     def reroute_service(service_id: str, ip_path: list[str], which: str = "working") -> dict:
         """Move a service onto a different sequence of IP links. `which` is the path to
         move: "working" (default) or "protection". Raises if the links do not connect
-        the service's two routers or `which` is something else. Changes the current
+        the service's two routers. Changes the current
         network, also when there are warnings.
 
         `warnings` (possibly empty) are about the state after the move, and about the
@@ -597,14 +688,15 @@ def build_app(*, model: NetworkModel | None = None,
         - the working and protection paths are no longer physically disjoint, so one
           failure can take down both."""
         model = snapshots.current()
+        _check_service(model, service_id)
+        _check("IP link", ip_path, {link.id for link in model.list_ip_links()})
+        _check("which", [which], ("working", "protection"))
         if which == "working":
             model.set_service_working_path(service_id, tuple(ip_path))
             key = "working_path"
-        elif which == "protection":
+        else:
             model.set_service_protection_path(service_id, tuple(ip_path))
             key = "protection_path"
-        else:
-            raise ValueError(f"unrecognized which {which!r}: expected 'working' or 'protection'")
         svc = model.get_service(service_id)
         warnings = (_reroute_overload_warnings(model, svc, ip_path, which)
                     + _lost_disjointness_warnings(model, svc))
@@ -616,8 +708,9 @@ def build_app(*, model: NetworkModel | None = None,
         return srlgs_dict(snapshots.current())
 
     @tool
-    def get_srlg_members(srlg_id: str) -> list[str]:
+    def get_srlg_members(srlg_id: str) -> list[str] | dict:
         """Return the asset ids belonging to an SRLG."""
+        _check("SRLG", [srlg_id], {g.id for g in snapshots.current().list_srlgs()})
         return list(snapshots.current().get_srlg_members(srlg_id))
 
     @tool
@@ -646,12 +739,15 @@ def build_app(*, model: NetworkModel | None = None,
     @tool
     def get_risk_group(rg_id: str) -> dict:
         """Return a single risk group by id."""
+        _check_risk_group(snapshots.current(), rg_id)
         return _risk_group_dict(snapshots.current().get_risk_group(rg_id))
 
     @tool
     def get_exposure(service_id: str, risk_group_id: str) -> dict:
         """Intersect a service's working and protection asset footprints with a risk group.
         both_intersect=True signals the design-time-disjoint-but-now-correlated case."""
+        _check_service(snapshots.current(), service_id)
+        _check_risk_group(snapshots.current(), risk_group_id)
         res = _compute_exposure(snapshots.current(), service_id, risk_group_id)
         return {
             "service_id": res.service_id,
@@ -672,12 +768,14 @@ def build_app(*, model: NetworkModel | None = None,
         `paths`; no route gives status 'no_solution', and k < 1 gives {"error": ...}.
 
         constraints: {"avoid": {"assets": [...], "srlgs": [...], "risk_groups": [...]}},
-        every key optional. Raises for a key that is not one of these and for a group that
-        does not exist; unknown asset names are ignored. Assets marked failed by
+        every key optional. A key that is not one of these, or a group that does not exist,
+        gives {"error": "invalid_constraints"}; unknown asset names are ignored. Assets marked failed by
         inject_failure are always avoided."""
         if k < 1:
             # The solver would answer "no_solution", which means no route exists.
             return {"error": "k must be >= 1", "k": k}
+        _check_sites(snapshots.current(), src, dst)
+        _check_rules(snapshots.current(), constraints)
         res = _compute_paths(snapshots.current(), src, dst, k, constraints)
         return routing_result_dict(res)
 
@@ -690,7 +788,7 @@ def build_app(*, model: NetworkModel | None = None,
     ) -> dict:
         """Audit whether two existing OMS-sequence paths are disjoint under a
         basis ∈ {physical, srlg, risk_group, union} and level ∈ {node, link,
-        srlg, risk_group}; raises for any other. Returns shared_assets/shared_groups
+        srlg, risk_group}. Returns shared_assets/shared_groups
         when not disjoint. A lightpath needs the fibers of both directions, so the lines
         back count too.
 
@@ -713,6 +811,9 @@ def build_app(*, model: NetworkModel | None = None,
         endpoints on hand (e.g. a service's src_router/dst_router resolved to
         optical nodes) should pass them explicitly. Omitted (None), the prior
         positional-inference behavior is preserved."""
+        _check_oms(snapshots.current(), [*path_a, *path_b])
+        _check_sites(snapshots.current(), *(endpoints_a or ()), *(endpoints_b or ()))
+        _check_basis_and_level(basis, level)
         ea = tuple(endpoints_a) if endpoints_a is not None else None
         eb = tuple(endpoints_b) if endpoints_b is not None else None
         res = _check_disjointness(snapshots.current(), path_a, path_b, basis, level,
@@ -753,6 +854,9 @@ def build_app(*, model: NetworkModel | None = None,
 
         The returned dict includes `exhaustive`: False when one of these limits stopped
         the search, so that 'no_solution' does not prove that no disjoint pair exists."""
+        _check_sites(snapshots.current(), src, dst)
+        _check_basis_and_level(basis, level)
+        _check_rules(snapshots.current(), constraints)
         res = _compute_disjoint_paths(
             snapshots.current(), src, dst, basis, level, best_effort,
             constraints=constraints)
@@ -764,6 +868,7 @@ def build_app(*, model: NetworkModel | None = None,
         `feasible` and the `clashes` per OMS. A frequency that is not a channel of the
         grid (100 GHz apart, 191.4 to 196.1 THz) gives {"error": "off_grid_frequency"}.
         A lightpath also occupies its channel on the lines back."""
+        _check_oms(snapshots.current(), path)
         grid = SpectrumGrid.default()
         error = _off_grid_error(grid, center_freq_hz)
         if error is not None:
@@ -783,6 +888,7 @@ def build_app(*, model: NetworkModel | None = None,
         a protected demand. Routing is always shortest-path; there is no separate
         objective mode."""
         model = snapshots.current()
+        _check_demands(model, demands)
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
         return _json_safe(placement_result_dict(_solve_rsa(model, qot, demands)))
 
@@ -809,6 +915,7 @@ def build_app(*, model: NetworkModel | None = None,
         weights: per-demand priority (demand id -> ordering weight, higher =
         placed first); does not feed evaluate_objective's cost vector."""
         model = snapshots.current()
+        _check_demands(model, demands)
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
         return allocation_result_dict(
             _solve_allocation(model, qot, demands, spare_inventory, weights=weights))
@@ -843,12 +950,17 @@ def build_app(*, model: NetworkModel | None = None,
         stopped working; `within_threshold` marks a margin of at most threshold_db.
 
         asset_id is ONE amplifier, with nf_delta (dB added to its noise figure), or ONE
-        fiber, with loss_delta (dB added to its loss). Raises, changing nothing, if both
-        deltas are given or a value would fall below zero.
+        fiber, with loss_delta (dB added to its loss). Never give both. Raises, changing
+        nothing, if a value would fall below zero.
 
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
+        model = snapshots.current()
+        if nf_delta:
+            _check("amplifier", [asset_id], model._amplifiers)
+        if loss_delta:
+            _check("fiber", [asset_id], model._fibers)
         report = _inject_degradation(
-            snapshots.current(), store=results, asset_id=asset_id,
+            model, store=results, asset_id=asset_id,
             nf_delta=nf_delta, loss_delta=loss_delta, threshold_db=threshold_db)
         return degradation_report_dict(report)
 
@@ -858,10 +970,13 @@ def build_app(*, model: NetworkModel | None = None,
         (capacity 0), also when it is a fiber of the return direction.
 
         asset_ids: ids of fibers, amplifiers, ROADMs, OMS, lightpaths or IP links. A site
-        name stands for its ROADM. Raises, changing nothing, if a name is unknown.
+        name stands for its ROADM. One unknown name refuses the call and changes nothing.
 
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
-        report = _inject_failure(snapshots.current(), tuple(asset_ids))
+        model = snapshots.current()
+        # A site name stands for its ROADM.
+        _check_assets(model, (a for a in asset_ids if not model.has_roadm(f"roadm_{a}")))
+        report = _inject_failure(model, tuple(asset_ids))
         return failure_report_dict(report)
 
     @tool
@@ -883,6 +998,7 @@ def build_app(*, model: NetworkModel | None = None,
             model_b = snapshots.get(state_b)
         except KeyError as exc:
             return {"error": "unknown or expired state id", "id": str(exc)}
+        _check_channel(model_a, oms_sequence, direction, mode_id, loading_channels)
         res = _whatif_sensitivity(
             model_a, model_b, store=results,
             oms_sequence=tuple(oms_sequence), direction=Direction(direction),
@@ -893,8 +1009,8 @@ def build_app(*, model: NetworkModel | None = None,
     @tool
     def compute_restoration(service_id: str, avoid: dict | None = None) -> dict:
         """Enumerate recovery candidates for a service over survivors. `avoid` is
-        {assets?: [...], srlgs?: [...], risk_groups?: [...]}; raises for another key or
-        a group that does not exist. Failed assets are always avoided. `srlgs` matches static SRLG ids, `risk_groups`
+        {assets?: [...], srlgs?: [...], risk_groups?: [...]}, as in
+        compute_paths. Failed assets are always avoided. `srlgs` matches static SRLG ids, `risk_groups`
         matches dynamic RiskGroup ids only (distinct namespaces).
         Read-only: returns typed candidates (full + degraded) with status
         solution/partial/no_solution. Every candidate here restores only the
@@ -904,6 +1020,8 @@ def build_app(*, model: NetworkModel | None = None,
         (route_service(protected=True) + reroute_service(which="protection")), not
         something this call does automatically. Does not mutate or commit anything."""
         model = snapshots.current()
+        _check_service(model, service_id)
+        _check_rules(model, {"avoid": avoid})
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
         res = _compute_restoration(model, qot, service_id, avoid=avoid)
         return restoration_result_dict(res)
@@ -936,6 +1054,8 @@ def build_app(*, model: NetworkModel | None = None,
         and does not fail on them, also if the plan makes them smaller. Signal quality is computed for settled states, not
         for the moment of switching."""
         try:
+            _check_basis_and_level(basis, level)
+            _check("baseline", [baseline], _BASELINES)
             report = _validate_plan(
                 snapshots.current(), _plan_from_dict(plan), store=results,
                 basis=basis, level=level, dropped_tolerance_gbps=dropped_tolerance_gbps,
@@ -1081,6 +1201,8 @@ def build_app(*, model: NetworkModel | None = None,
         baseline="standing" lists problems from before the plan under `pre_existing`
         and does not fail on them."""
         try:
+            _check_basis_and_level(basis, level)
+            _check("baseline", [baseline], _BASELINES)
             parsed = _plan_from_dict(plan)
         except Exception as exc:
             return commit_result_dict(CommitResult(
@@ -1101,13 +1223,15 @@ def build_app(*, model: NetworkModel | None = None,
         """Service-level routing/restoration menu on the layered graph. avoid=None ->
         first-time routing; avoid={assets?,srlgs?,risk_groups?} -> restoration
         (srlgs matches static SRLG ids, risk_groups matches dynamic RiskGroup ids
-        only); raises for another key or a group that does not exist. Failed assets are
-        always avoided. protected=True returns a disjoint-pair menu (best_effort ->
+        only), as in compute_paths. Failed assets are always avoided. protected=True returns a disjoint-pair menu (best_effort ->
         min-overlap PARTIAL). status 'partial' also means that every option carries only
         part of the demand. Read-only. weights: per-cost-term weights for the
         7-term objective scalar (e.g. {"transponders": 2.0}); not a per-demand
         priority."""
         model = snapshots.current()
+        _check_service(model, service_id)
+        _check_basis_and_level(basis, level)
+        _check_rules(model, {"avoid": avoid})
         qot = make_adapter_evaluator(model, results, harvest_cache=harvest_cache)
         res = _route_service(model, qot, service_id, protected=protected, basis=basis,
                              level=level, best_effort=best_effort, avoid=avoid, weights=weights)
