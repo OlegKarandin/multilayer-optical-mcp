@@ -15,15 +15,14 @@ multilayer-optical-network       simulator (local folder: multilayer-optical-mcp
 ```
 
 ## Now
-- GitHub has `master` as of 2026-12-15, with simulator v0.2.3. Local `master`, not pushed, adds the cleanup of
-  2026-12-16: shorter code and tests, these notes, and fixes for the server bugs found that day.
+- `master` holds the cleanup of 2026-12-16: shorter code and tests, these notes, and fixes for the server bugs found
+  that day. It uses simulator v0.2.3.
 - The client runs the copy installed in the conda env, so nothing here reaches it before a reinstall.
 
 ## Next
-1. Push `master` when the user agrees.
-2. Reinstall the server in the conda env when the client should get the fixes. On the client's episodes the free
-   baselines gave the same scores with the old and the new server (measured 2026-12-16).
-3. Not now (decided 2026-12-16): move to a newer simulator. The server then needs, from the simulator's notes:
+1. Reinstall the server in the conda env when work on the client resumes (the user chose to wait, 2026-12-16). On the
+   client's episodes the free baselines gave the same scores with the old and the new server (measured 2026-12-16).
+2. Not now (decided 2026-12-16): move to a newer simulator. The server then needs, from the simulator's notes:
    - load per direction: `offered_load_per_link` and `reserved_capacity_per_link` are gone, replaced by
      `offered_load_per_direction` and `reserved_per_direction` (the server cannot start until this is done);
    - its own wavelength check, `_occupied_slot_error`, to count the return lines too (`two_way_lines`);
@@ -31,7 +30,7 @@ multilayer-optical-network       simulator (local folder: multilayer-optical-mcp
    - `test_inject_failure_tool_unknown_asset_does_not_down_lightpath` to expect an error. With the two old
      functions stood in for, the other 95 tests pass (measured there);
    - tool descriptions checked again: "link" disjointness, reverse fibres and unknown names change meaning.
-4. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
+3. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
 
 ## Waiting for the user
 1. Return an error record for unknown names everywhere? Some tools raise. Recommended: yes; clients see a change.
