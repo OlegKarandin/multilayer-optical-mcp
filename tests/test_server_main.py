@@ -37,3 +37,37 @@ def test_server_main_reports_a_fingerprint_mismatch_without_a_traceback(
     assert "sha256:" in err
     assert str(other) in err and str(state) in err
     assert "Traceback" not in err
+
+
+TOPOLOGY_TEXT = json.dumps(TOPOLOGY)
+BAD_STATE = json.dumps(dump_state(
+    _built(), fingerprint=topology_fingerprint(TOPOLOGY), meta={}) | {"ip_links": ["x"]})
+
+
+@pytest.mark.parametrize("topology, state, blamed", [
+    (None, None, "topology.json"),
+    ("{not json", None, "topology.json"),
+    ("[]", None, "topology.json"),
+    ('{"nodes": []}', None, "topology.json"),
+    ('{"graph": {"nodes": [{"id": "a"}], "edges": [{"src": "a"}]}}', None, "topology.json"),
+    (TOPOLOGY_TEXT, None, "state.json"),
+    (TOPOLOGY_TEXT, "{not json", "state.json"),
+    (TOPOLOGY_TEXT, "[]", "state.json"),
+    (TOPOLOGY_TEXT, BAD_STATE, "state.json"),
+], ids=["no topology", "topology not JSON", "topology a list", "no graph", "incomplete edge",
+        "no state", "state not JSON", "state a list", "bad state record"])
+def test_server_main_names_the_file_it_cannot_load(
+        monkeypatch, tmp_path, capsys, topology, state, blamed):
+    """None: the file does not exist."""
+    argv = ["multilayer-optical-mcp"]
+    for name, text in (("topology", topology), ("state", state)):
+        path = tmp_path / f"{name}.json"
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
+        if name == "topology" or blamed == "state.json":
+            argv += [f"--{name}", str(path)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        server.main()
+    assert exc.value.code == 2
+    assert blamed in capsys.readouterr().err

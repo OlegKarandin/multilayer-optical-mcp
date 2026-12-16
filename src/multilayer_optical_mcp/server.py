@@ -11,9 +11,11 @@ have the same name as the function they call.
 from __future__ import annotations
 
 import argparse
+import json
 import threading
 from dataclasses import asdict, replace
 from functools import wraps
+from pathlib import Path
 
 from mcp.server import MCPServer
 
@@ -1109,6 +1111,12 @@ def main() -> None:
 
     model = None
     if args.topology:
+        files = [args.topology] + ([args.state] if args.state else [])
+        for path in files:
+            try:
+                json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:  # ValueError: not JSON, or not text
+                parser.error(f"cannot read {path}: {exc}")
         modes = default_modes()
         try:
             if args.state:
@@ -1119,4 +1127,7 @@ def main() -> None:
             # The usual cause is a topology rebuilt after the state file. The
             # message names both files; a traceback would bury it.
             parser.error(str(exc))
+        except (LookupError, ValueError, TypeError, AttributeError) as exc:
+            parser.error(f"{' or '.join(files)} does not have the expected content: "
+                         f"{type(exc).__name__}: {exc}")
     build_app(model=model).run()
