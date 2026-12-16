@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
 
@@ -38,14 +38,16 @@ from multilayer_optical_network.model.exposure import compute_exposure as _compu
 from multilayer_optical_network.model.ip_assets import IPLink, Service
 from multilayer_optical_network.model.ip_routing import (
     affected_services as _affected_services,
-    offered_load_per_link as _offered_load_per_link,
-    reserved_capacity_per_link as _reserved_capacity_per_link,
+    directions_crossed as _directions_crossed,
+    offered_load_per_direction as _offered_load_per_direction,
+    reserved_per_direction as _reserved_per_direction,
     simulate_ip_routing as _simulate_ip_routing,
 )
 from multilayer_optical_network.model.json_safety import safe_float as _safe_float
 from multilayer_optical_network.model.modes import default_modes
 from multilayer_optical_network.model.network import NetworkModel
 from multilayer_optical_network.model.objective import evaluate_objective as _evaluate_objective
+from multilayer_optical_network.model.optical_network import two_way_lines as _two_way_lines
 from multilayer_optical_network.model.plan import (
     Plan, PlanError, PlanOp, ProvisionLightpath, SetModulationFormat, TeardownLightpath,
     apply_op as _apply_op,
@@ -163,34 +165,22 @@ def _unknown_asset_ids(model: NetworkModel, asset_ids: list[str]) -> list[str]:
 # ---------------------------- checks and reports for the single-change tools
 # (provision_lightpath, teardown_lightpath, set_modulation_format, reroute_service)
 
-# Far above floating-point rounding (under 1 Hz), far below the 100 GHz grid.
-_GRID_TOLERANCE_HZ = 1e6
-
-
 def _off_grid_error(grid: SpectrumGrid, center_freq_hz: float) -> dict | None:
-    """Typed error if center_freq_hz is not the centre of a grid channel. The
-    simulator's slot_of rounds, so it only objects outside the band."""
+    """Typed error if center_freq_hz is not the centre of a grid channel."""
     try:
-        nearest = grid.freq(grid.slot_of(center_freq_hz))
+        grid.channel_of(center_freq_hz)
     except ValueError as exc:
-        detail = str(exc)
-    else:
-        if abs(center_freq_hz - nearest) <= _GRID_TOLERANCE_HZ:
-            return None
-        detail = (f"frequency {center_freq_hz:.0f} Hz is between grid channels; "
-                  f"the nearest is {nearest:.0f} Hz")
-    return {
-        "error": "off_grid_frequency",
-        "detail": detail,
-        "center_freq_hz": center_freq_hz,
-    }
+        return {"error": "off_grid_frequency", "detail": str(exc),
+                "center_freq_hz": center_freq_hz}
+    return None
 
 
 def _occupied_slot_error(
     model: NetworkModel, oms_sequence: tuple, center_freq_hz: float,
 ) -> dict | None:
     """Typed error if center_freq_hz is off the grid or already lit on an OMS of
-    the path; None if it is free. Existing off-grid lightpaths are skipped
+    the path; None if it is free. A lightpath is two signals, one each way, so it
+    also lights the lines back. Existing off-grid lightpaths are skipped
     (build_spectrum_state would raise on them): they are not this request's fault."""
     grid = SpectrumGrid.default()
     error = _off_grid_error(grid, center_freq_hz)
@@ -206,7 +196,7 @@ def _occupied_slot_error(
             continue
         if lp_slot != slot:
             continue
-        for oms_id in lp.oms_sequence:
+        for oms_id in _two_way_lines(model, lp.oms_sequence):
             if oms_id in requested:
                 clashes.setdefault(oms_id, []).append(lp.id)
     if not clashes:
@@ -225,13 +215,6 @@ def _occupied_slot_error(
     }
 
 
-def _shortfall_gbps(v: Violation) -> float:
-    """How much capacity is missing, for the violations that have a size."""
-    if v.type is ViolationType.PROTECTION_NOT_VIABLE:
-        return v.detail["demand_gbps"] - v.detail["protection_capacity_gbps"]
-    return v.detail.get("offload_gbps", v.detail.get("overflow_gbps", 0.0))
-
-
 def _reject_if_harmful(
     model: NetworkModel, op: PlanOp, results: QoTResultStore, *,
     lightpath_id: str, own_ip_links: frozenset,
@@ -239,36 +222,21 @@ def _reject_if_harmful(
     """Replay `op`, a change to one lightpath, on a clone. Returns the validation
     report if the change does new harm to anything else, else None.
 
-    New: the same kind of violation was not there for the same asset before the
-    change, or it was and more capacity is missing now. In the returned report
-    `violations` holds what is new and `pre_existing` the rest.
-
-    Not harm to others, so never a reason to refuse:
+    The simulator tells what is new or worse (`violations`) from what was there before
+    (`pre_existing`). Not harm to others, so never a reason to refuse:
     - the changed lightpath not working in its mode, its own IP links
       (`own_ip_links`) overloaded, and the loss of traffic routed over them;
     - too little capacity on a link that was down before: some is better than none."""
     try:
-        before = _validate_plan(model, Plan(ops=()), store=results).violations
-        report = _validate_plan(model, Plan(ops=(op,)), store=results)
+        before = _validate_plan(model, Plan(ops=()), store=results, baseline="standing")
+        report = _validate_plan(model, Plan(ops=(op,)), store=results, baseline="standing")
     except Exception as exc:
         return _invalid_plan_report(exc)
 
-    old_shortfall = {(v.type, v.asset_id): _shortfall_gbps(v) for v in before}
-    infeasible_before = {v.asset_id for v in before if v.type is ViolationType.MODE_INFEASIBLE}
-    # With two lightpaths on one wavelength the simulator does not judge signal
-    # quality or capacity at all, so for those "new" would mean nothing.
-    clash_before = any(v.type is ViolationType.SPECTRUM_CLASH for v in before)
-
-    def is_new(v: Violation) -> bool:
-        key = (v.type, v.asset_id)
-        return key not in old_shortfall or _shortfall_gbps(v) > old_shortfall[key]
+    infeasible_before = {v.asset_id for v in before.pre_existing
+                         if v.type is ViolationType.MODE_INFEASIBLE}
 
     def harms_others(v: Violation) -> bool:
-        if v.type in (ViolationType.INVALID_PLAN, ViolationType.SPECTRUM_CLASH,
-                      ViolationType.DISJOINTNESS_COLLAPSE):
-            return True
-        if clash_before:
-            return False
         if v.type is ViolationType.MODE_INFEASIBLE:
             return v.asset_id != lightpath_id
         if v.type is ViolationType.DROPPED_TRAFFIC:
@@ -281,11 +249,9 @@ def _reject_if_harmful(
             return carrier is not None and carrier not in infeasible_before
         return True
 
-    new = tuple(v for v in report.violations if is_new(v))
-    if not any(harms_others(v) for v in new):
+    if not any(harms_others(v) for v in report.violations):
         return None
-    old = tuple(v for v in report.violations if not is_new(v))
-    return validation_report_dict(replace(report, violations=new, pre_existing=old))
+    return validation_report_dict(report)
 
 
 def _recompute_and_report_qot(
@@ -328,15 +294,18 @@ def _recompute_and_report_qot(
     }
 
 
-def _reroute_overload_warnings(model: NetworkModel, ip_path: list[str], which: str) -> list[str]:
-    """Links of the new path that are now over capacity. offered_load_per_link
-    counts working paths only, so a protection reroute also adds the capacity
-    reserved for protection."""
-    load = _offered_load_per_link(model)
-    reserved = _reserved_capacity_per_link(model) if which == "protection" else {}
+def _reroute_overload_warnings(
+    model: NetworkModel, svc: Service, ip_path: list[str], which: str,
+) -> list[str]:
+    """Links of the new path that are now over capacity in the direction the service
+    crosses them: each direction has the link's full capacity. The offered load counts
+    working paths only, so a protection reroute also adds the capacity reserved for
+    protection."""
+    load = _offered_load_per_direction(model)
+    reserved = _reserved_per_direction(model) if which == "protection" else {}
     warnings: list[str] = []
-    for ip_id in ip_path:
-        offered = load[ip_id]
+    for ip_id, router in _directions_crossed(model, svc, tuple(ip_path)):
+        offered = load[ip_id, router]
         try:
             cap = model.ip_link_capacity_gbps(ip_id)
         except LookupError:
@@ -347,11 +316,11 @@ def _reroute_overload_warnings(model: NetworkModel, ip_path: list[str], which: s
                 f"until the next recompute."
             )
             continue
-        res = reserved.get(ip_id, 0.0)
+        res = reserved.get((ip_id, router), 0.0)
         committed = offered + res
         if res > 0 and committed > cap:
             warnings.append(
-                f"IP link {ip_id!r} is protection-reservation "
+                f"IP link {ip_id!r} from {router!r} is protection-reservation "
                 f"oversubscribed on the new protection path: working "
                 f"load {offered:.3f} Gbps + reserved protection "
                 f"{res:.3f} Gbps = {committed:.3f} Gbps > derived "
@@ -359,7 +328,7 @@ def _reroute_overload_warnings(model: NetworkModel, ip_path: list[str], which: s
             )
         elif offered > cap:
             warnings.append(
-                f"IP link {ip_id!r} is oversubscribed on the new {which} "
+                f"IP link {ip_id!r} from {router!r} is oversubscribed on the new {which} "
                 f"path: offered load {offered:.3f} Gbps > derived "
                 f"capacity {cap:.3f} Gbps."
             )
@@ -482,7 +451,8 @@ def build_app(*, model: NetworkModel | None = None,
         beside it.
 
         loading_channels: every channel on the path, as a list of {center_freq_hz,
-        slot_width_hz, mode_id, power_dbm (optional: default launch power)}.
+        slot_width_hz, mode_id, power_dbm (optional: default launch power)}. Each channel
+        disturbs the others with the symbol rate of its mode.
         center_freq_hz: which of them to answer for, exactly as listed. Without it
         the answer is for the first listed channel whose mode is mode_id, so the
         order of the list matters.
@@ -513,13 +483,13 @@ def build_app(*, model: NetworkModel | None = None,
         channels were lit. Nothing is saved: the network keeps its stored QoT.
 
         loading_channels: every channel to assume lit, not only the added ones, as a
-        list of {center_freq_hz, slot_width_hz, mode_id, power_dbm (optional)}. Only
-        the frequency counts here: width, mode and power are ignored.
+        list of {center_freq_hz, slot_width_hz, mode_id, power_dbm (optional)}. For a
+        channel that is not lit yet, the symbol rate of its mode and its power count.
 
         Returns a dict keyed by lightpath id; each value is the worse of the two
         directions, with a `result_id` for get_qot_breakdown. A channel carries no
         path. One at the frequency of an existing lightpath is taken to be that
-        lightpath, so this tool cannot show the effect of reusing the frequency on
+        lightpath, in its present mode, so this tool cannot show the effect of reusing the frequency on
         another path (use compute_qot on that path). Any other channel is assumed
         to disturb every lightpath; those frequencies are listed under
         "_broadcast_to_all_lightpaths_hz"."""
@@ -580,8 +550,9 @@ def build_app(*, model: NetworkModel | None = None,
     def get_ip_topology() -> dict:
         """Routers and IP links. Each link has its lightpath, its capacity (from the
         lightpath's mode; 0 when the margin is negative, null when not computed yet)
-        and `load_gbps`: the demand of the services whose working path uses it. That
-        load ignores failures; simulate_ip_routing gives the load after failover."""
+        and `load_from`: the demand of the services whose working path uses it, by the
+        router it leaves from. Each direction has the full capacity; `load_gbps` is the
+        busier one. The load ignores failures; simulate_ip_routing gives the load after failover."""
         return ip_topology_dict(snapshots.current())
 
     @tool
@@ -602,7 +573,9 @@ def build_app(*, model: NetworkModel | None = None,
         load. A service whose working path is down rides its protection path; no new
         route is computed.
 
-        Returns `utilizations` (per IP link), `congestion` (links over capacity),
+        Returns `utilizations` (per IP link; `offered_from` has the load by the router it
+        leaves from, the other figures are those of the busier direction, and each
+        direction has the full capacity), `congestion` (links over capacity either way),
         `restored` (services riding their protection path) and `dropped` (services
         with no usable path, links that are down, and `overflow_gbps`, the excess on
         congested links). get_ip_topology's `load_gbps` ignores failures instead."""
@@ -615,7 +588,8 @@ def build_app(*, model: NetworkModel | None = None,
         the service's two routers or `which` is something else. Changes the current
         network, also when there are warnings.
 
-        `warnings` (possibly empty) are about the state after the move:
+        `warnings` (possibly empty) are about the state after the move, and about the
+        direction in which the service crosses a link:
         - which="working": a link of the new path now carries more than its capacity,
           or its capacity is unknown. Only working traffic is counted.
         - which="protection": the same, counting working traffic plus all capacity
@@ -632,7 +606,7 @@ def build_app(*, model: NetworkModel | None = None,
         else:
             raise ValueError(f"unrecognized which {which!r}: expected 'working' or 'protection'")
         svc = model.get_service(service_id)
-        warnings = (_reroute_overload_warnings(model, ip_path, which)
+        warnings = (_reroute_overload_warnings(model, svc, ip_path, which)
                     + _lost_disjointness_warnings(model, svc))
         return {"service_id": svc.id, key: list(getattr(svc, key)), "warnings": warnings}
 
@@ -698,7 +672,9 @@ def build_app(*, model: NetworkModel | None = None,
         `paths`; no route gives status 'no_solution', and k < 1 gives {"error": ...}.
 
         constraints: {"avoid": {"assets": [...], "srlgs": [...], "risk_groups": [...]}},
-        every key optional. Assets marked failed by inject_failure are always avoided."""
+        every key optional. Raises for a key that is not one of these and for a group that
+        does not exist; unknown asset names are ignored. Assets marked failed by
+        inject_failure are always avoided."""
         if k < 1:
             # The solver would answer "no_solution", which means no route exists.
             return {"error": "k must be >= 1", "k": k}
@@ -714,11 +690,13 @@ def build_app(*, model: NetworkModel | None = None,
     ) -> dict:
         """Audit whether two existing OMS-sequence paths are disjoint under a
         basis ∈ {physical, srlg, risk_group, union} and level ∈ {node, link,
-        srlg, risk_group}. Returns shared_assets/shared_groups when not disjoint.
+        srlg, risk_group}; raises for any other. Returns shared_assets/shared_groups
+        when not disjoint. A lightpath needs the fibers of both directions, so the lines
+        back count too.
 
         Caveat: `level` only has an effect for basis="physical" (and the
-        physical component of basis="union") — `node` compares optical nodes,
-        anything else compares spans. For basis="srlg"/"risk_group", `level`
+        physical component of basis="union") — `node` compares optical nodes
+        and spans, anything else spans only, so two paths may pass the same ROADM. For basis="srlg"/"risk_group", `level`
         is currently a no-op: both always use whole-group-membership (any
         overlap between a group's assets and the path's physical footprint,
         node or span, counts), regardless of which level value is passed.
@@ -773,15 +751,8 @@ def build_app(*, model: NetworkModel | None = None,
         as full-confidence proof of infeasibility on a very large or
         highly-parallel topology.
 
-        The returned dict includes `exhaustive` (bool, default True): False
-        when the search hit the total-candidate-emission cap before it could
-        finish, a partial signal that the candidate space was truncated. This
-        is a conservative, not complete, mitigation for the caveat above — it
-        catches the emission-cap case but does NOT detect truncation caused
-        solely by the narrower distinct-node-path cap, which can still leave
-        `exhaustive=True` on a search that was in fact cut short. Treat
-        `exhaustive=True` as "not known to be truncated," not as proof of
-        completeness."""
+        The returned dict includes `exhaustive`: False when one of these limits stopped
+        the search, so that 'no_solution' does not prove that no disjoint pair exists."""
         res = _compute_disjoint_paths(
             snapshots.current(), src, dst, basis, level, best_effort,
             constraints=constraints)
@@ -791,7 +762,8 @@ def build_app(*, model: NetworkModel | None = None,
     def check_spectrum_feasibility(path: list[str], center_freq_hz: float) -> dict:
         """Is the channel at center_freq_hz free on every OMS along the path? Returns
         `feasible` and the `clashes` per OMS. A frequency that is not a channel of the
-        grid (100 GHz apart, 191.4 to 196.1 THz) gives {"error": "off_grid_frequency"}."""
+        grid (100 GHz apart, 191.4 to 196.1 THz) gives {"error": "off_grid_frequency"}.
+        A lightpath also occupies its channel on the lines back."""
         grid = SpectrumGrid.default()
         error = _off_grid_error(grid, center_freq_hz)
         if error is not None:
@@ -820,8 +792,9 @@ def build_app(*, model: NetworkModel | None = None,
     ) -> dict:
         """Greenfield heuristic: light new lightpaths from a per-site transponder
         count to serve as many weighted demands as possible. Each demand:
-        {id, src, dst, demand_gbps, protected?, constraints?}. `constraints`
-        (protected demands only): {basis?, level?, best_effort?} -- basis in
+        {id, src, dst, demand_gbps, protected?, constraints?}. `constraints`:
+        {avoid?} as in compute_paths, and for protected demands also
+        {basis?, level?, best_effort?} -- basis in
         {physical, srlg, risk_group, union}, level in {node, link, srlg,
         risk_group} (level is a no-op for basis srlg/risk_group -- see
         check_disjointness's docstring); defaults to physical/link/false
@@ -852,7 +825,8 @@ def build_app(*, model: NetworkModel | None = None,
     def whatif_max_feasible_mode() -> list[dict]:
         """Advisory read: per-lightpath current mode vs. the highest mode its
         recorded GSNR could carry, with direction (headroom/downshift/match/
-        infeasible). Never mutates and never gates — validate_plan stays the
+        infeasible). Modes with a higher symbol rate than the current one are not
+        proposed: the recorded GSNR does not tell theirs. Never mutates and never gates — validate_plan stays the
         commit gate for mode feasibility. Read-only."""
         rows = _max_feasible_mode_view(snapshots.current())
         return max_feasible_mode_dict(rows)
@@ -869,8 +843,8 @@ def build_app(*, model: NetworkModel | None = None,
         stopped working; `within_threshold` marks a margin of at most threshold_db.
 
         asset_id is ONE amplifier, with nf_delta (dB added to its noise figure), or ONE
-        fiber, with loss_delta (dB added to its loss). Never give both deltas: the call
-        fails and can leave one of them applied.
+        fiber, with loss_delta (dB added to its loss). Raises, changing nothing, if both
+        deltas are given or a value would fall below zero.
 
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         report = _inject_degradation(
@@ -880,8 +854,11 @@ def build_app(*, model: NetworkModel | None = None,
 
     @tool
     def inject_failure(asset_ids: list[str]) -> dict:
-        """What-if: mark assets as failed. Every lightpath that crosses one goes down
-        (capacity 0).
+        """What-if: mark assets as failed. Every lightpath that needs one goes down
+        (capacity 0), also when it is a fiber of the return direction.
+
+        asset_ids: ids of fibers, amplifiers, ROADMs, OMS, lightpaths or IP links. A site
+        name stands for its ROADM. Raises, changing nothing, if a name is unknown.
 
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
         report = _inject_failure(snapshots.current(), tuple(asset_ids))
@@ -916,8 +893,8 @@ def build_app(*, model: NetworkModel | None = None,
     @tool
     def compute_restoration(service_id: str, avoid: dict | None = None) -> dict:
         """Enumerate recovery candidates for a service over survivors. `avoid` is
-        {assets?: [...], srlgs?: [...], risk_groups?: [...]} (typically a
-        failure's asset set). `srlgs` matches static SRLG ids, `risk_groups`
+        {assets?: [...], srlgs?: [...], risk_groups?: [...]}; raises for another key or
+        a group that does not exist. Failed assets are always avoided. `srlgs` matches static SRLG ids, `risk_groups`
         matches dynamic RiskGroup ids only (distinct namespaces).
         Read-only: returns typed candidates (full + degraded) with status
         solution/partial/no_solution. Every candidate here restores only the
@@ -947,8 +924,7 @@ def build_app(*, model: NetworkModel | None = None,
           {"op": "set_modulation_format", "lightpath_id", "mode_id"}
           {"op": "reroute_service", "service_id", "ip_path": [IP link ids],
            "which": "working" or "protection"}                   (default "working")
-        An empty list checks the network as it is. A plan without the key `ops` counts
-        as empty too, so a misspelt key is not noticed.
+        An empty list checks the network as it is. An unknown key gives invalid_plan.
 
         Violations: mode_infeasible, spectrum_clash, ip_link_overload, dropped_traffic
         (also a service without any path), disjointness_collapse,
@@ -957,7 +933,7 @@ def build_app(*, model: NetworkModel | None = None,
         duplicate id). `state_index` is the step after which it was seen; `transient`
         means it is gone by the end of the plan, but it still fails the plan.
         baseline="standing" lists problems from before the plan under `pre_existing`
-        and does not fail on them. Signal quality is computed for settled states, not
+        and does not fail on them, also if the plan makes them smaller. Signal quality is computed for settled states, not
         for the moment of switching."""
         try:
             report = _validate_plan(
@@ -978,7 +954,8 @@ def build_app(*, model: NetworkModel | None = None,
         Refused, changing nothing:
         - {"error": "off_grid_frequency"}: not a channel of the grid (100 GHz apart,
           191.4 to 196.1 THz);
-        - {"error": "spectrum_clash"}: the channel is already used on an OMS of the path;
+        - {"error": "spectrum_clash"}: the channel is already used on an OMS of the path,
+          also by a lightpath that goes the other way;
         - a validation report with `ok` false: an unknown or duplicate name, or new harm
           to something else, such as another lightpath losing its last margin to the new
           channel. `violations` lists what the change would cause, `pre_existing` the
@@ -1124,8 +1101,10 @@ def build_app(*, model: NetworkModel | None = None,
         """Service-level routing/restoration menu on the layered graph. avoid=None ->
         first-time routing; avoid={assets?,srlgs?,risk_groups?} -> restoration
         (srlgs matches static SRLG ids, risk_groups matches dynamic RiskGroup ids
-        only). protected=True returns a disjoint-pair menu (best_effort ->
-        min-overlap PARTIAL). Read-only. weights: per-cost-term weights for the
+        only); raises for another key or a group that does not exist. Failed assets are
+        always avoided. protected=True returns a disjoint-pair menu (best_effort ->
+        min-overlap PARTIAL). status 'partial' also means that every option carries only
+        part of the demand. Read-only. weights: per-cost-term weights for the
         7-term objective scalar (e.g. {"transponders": 2.0}); not a per-demand
         priority."""
         model = snapshots.current()

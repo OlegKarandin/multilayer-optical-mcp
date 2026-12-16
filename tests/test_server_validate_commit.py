@@ -42,6 +42,15 @@ def test_provision_rejects_a_spectrum_clash(span_app):
     assert _lightpath_ids(span_app) == {"lp1"}
 
 
+def test_provision_rejects_a_clash_with_the_other_direction(span_app):
+    """lp1 is two signals, one each way, so it also lights the line back."""
+    light(span_app, "lp1")
+    out = provision(span_app, "lp2", oms=("omsAB_rev",), ends=("rB", "rA"))
+    assert out["error"] == "spectrum_clash"
+    assert out["oms_clashes"] == [{"oms_id": "omsAB_rev", "lightpaths": ["lp1"]}]
+    assert _lightpath_ids(span_app) == {"lp1"}
+
+
 @pytest.mark.parametrize("freq", [210e12, FREQ + 30e9], ids=["out of band", "between channels"])
 def test_an_off_grid_frequency_is_a_typed_error(span_app, freq):
     out = provision(span_app, "lp1", freq=freq)
@@ -248,9 +257,23 @@ def test_making_an_older_overload_worse_is_refused(lit_triangle_app):
     assert worse["offload_gbps"] == 150.0  # 50 before
 
 
+def test_a_new_overload_does_not_hide_behind_an_older_one_the_other_way(lit_triangle_app):
+    """ip-lpAC is 100G over from A to C. Without lpAB, svc moves there from C to A: 50G
+    over, less than the old overload, but new."""
+    app = lit_triangle_app
+    for lp in ("lpAB", "lpCB"):
+        call_tool(app, "set_modulation_format", lightpath_id=lp, mode_id=HIGHEST_MODE)
+    n = current(app)
+    n.add_service(Service("big", "rA", "rC", 400.0, working_path=("ip-lpAC",)))
+    n.add_service(Service("svc", "rB", "rA", 350.0, working_path=("ip-lpAB",),
+                          protection_path=("ip-lpCB", "ip-lpAC")))
+    out = call_tool(app, "teardown_lightpath", lightpath_id="lpAB")
+    [new] = [v for v in out["violations"] if v["type"] == "ip_link_overload"]
+    assert (new["asset_id"], new["from_router"], new["offload_gbps"]) == ("ip-lpAC", "rC", 50.0)
+
+
 def test_a_standing_spectrum_clash_can_be_torn_down(lit_triangle_app):
-    """The simulator judges no signal quality while a clash stands, so what it finds
-    once the clash is gone is not new."""
+    """The damage elsewhere is older than the change, although a clash stood beside it."""
     app = lit_triangle_app
     current(app).add_service(Service("unprotected", "rA", "rB", 10.0, working_path=("ip-lpAB",),
                                      protection_path=("ip-lpAC", "ip-lpCB")))
@@ -316,6 +339,18 @@ def test_a_malformed_plan_is_a_typed_result_not_an_exception(span_app):
     commit = call_tool(span_app, "commit_plan", plan=plan)
     assert commit["status"] == "rejected"
     assert commit["diff"]["error"] == violation["message"]
+
+
+@pytest.mark.parametrize("plan", [
+    {"operations": [{"op": "teardown_lightpath", "lightpath_id": "lp1"}]},
+    {"ops": [{"op": "reroute_service", "service_id": "s", "ip_path": [], "wich": "protection"}]},
+])
+def test_a_misspelt_key_in_a_plan_is_not_ignored(span_app, plan):
+    [violation] = call_tool(span_app, "validate_plan", plan=plan)["violations"]
+    assert violation["type"] == "invalid_plan"
+    assert INTERNAL_ERROR not in violation["message"]
+    assert call_tool(span_app, "commit_plan", plan=plan, dry_run=False,
+                     confirm=True)["status"] == "rejected"
 
 
 def test_an_internal_error_is_not_blamed_on_the_plan(span_app, monkeypatch):

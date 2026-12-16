@@ -87,34 +87,25 @@ operating state built offline by the simulator's
 - **Design margin is invisible.** Margins are 0.5 dB lower than GSNR minus the
   `required_gsnr_db` that `get_transceiver_modes` shows. Only `mode_infeasible`
   violations name it (`design_margin_db`).
-- **Known wrong answers of simulator v0.2.3,** fixed in the simulator but not
-  released (its review of 2026-12-15; the first and fourth reproduced here):
-  - `route_service`, `compute_restoration` and `solve_allocation` can light a new
-    lightpath on a failed fibre. Pass the failed assets in `avoid` as well;
-    `solve_allocation` has no such argument.
-  - Protected routing can answer `no_solution` although a disjoint pair exists: 63
-    of 272 site pairs of `german_17` (measured there). `compute_disjoint_paths`
-    finds them.
-  - `baseline="standing"` still rejects a repair that takes several steps.
-  - `inject_failure` ignores unknown names silently, and a bare site name counts
-    as one: use `roadm_1`, not `1`. `define_risk_group` does list unknown names.
-  - Failing the return-direction fibre of a lightpath does not take it down.
-  - Spare capacity offered to new traffic may be reserved for protection.
-  - `level="link"` gives the same verdict as `level="node"`.
-  - Misspelt keys in `avoid` or `constraints` are ignored, and so is a plan's missing
-    `ops` key: the call answers as if nothing had been asked.
-  - A plan may light a frequency between two channels.
+- **Simulator v0.3.0 is stricter than v0.2.3.** Unknown names in `inject_failure`, unknown keys or
+  groups in `avoid` and `constraints`, unknown levels and unknown plan keys are refused, where they
+  were ignored. `inject_failure` takes a site name as its ROADM.
+- **Each direction of an IP link has the full capacity,** and a lightpath occupies its channel both
+  ways. Code here that adds up load or looks for a free channel must count per direction
+  (`offered_load_per_direction`) and on the return lines (`two_way_lines`).
+- **The storm benchmark does not use this version.** It is pinned to commit `4a53150`, the last one on
+  simulator v0.2.3, whose wrong answers its notes accept.
 
 ## Working here
 
-- **Environment:** conda env `multilayer-optical-mcp`, with the simulator
+- **Environment:** conda env `multilayer-optical-mcp-server`, with the simulator
   installed from its git tag (not an editable checkout). Commands are in
-  notes/STATE.md.
+  notes/STATE.md. The env `multilayer-optical-mcp` belongs to the storm benchmark: it
+  holds the old server on simulator v0.2.3. Install nothing into it.
 - **Installing on Windows:** if `pip install .` fails with "No such file ...
   dependency_links.txt", the folder path is too long (260 characters is the
   limit). Install from a shorter path.
-- **`pytest` tests this checkout** (`pythonpath` in `pyproject.toml`). The client runs the copy
-  installed in the conda env, so a change reaches it only after a reinstall.
+- **`pytest` tests this checkout** (`pythonpath` in `pyproject.toml`).
 - **Tests call tools through `call_tool`.** It goes through the registered tool
   function, so argument handling and serialization are tested too. Add a test
   for every new tool or argument.

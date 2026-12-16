@@ -20,19 +20,27 @@ QOT_QUERY = {"oms_sequence": ["omsAB"], "direction": "forward", "mode_id": LOWES
     ("recompute_qot_under_loading", {"loading_channels": [channel()]}),
     ("inject_degradation", {"asset_id": "boost_omsAB", "nf_delta": 1.0}),
     ("validate_plan", {"plan": {"ops": []}}),
-    ("evaluate_objective", {}),
-    # The route avoids the failed span; its cost still sums every margin.
-    ("route_service", {"service_id": "svcAC"}),
 ])
 def test_infinite_margin_is_sent_as_a_string(triangle_app, tool, args):
     light(triangle_app, "lp1")
-    current(triangle_app).add_service(Service("svcAC", "rA", "rC", 100.0))
     call_tool(triangle_app, "inject_failure", asset_ids=["f_omsAB"])
 
     out = call_tool(triangle_app, tool, **args)
 
     payload = json.dumps(out, allow_nan=False)  # raises on a bare inf or NaN
     assert '"-Infinity"' in payload
+
+
+def test_costs_stay_numbers_after_a_failure(triangle_app):
+    """Otherwise every repair option would cost the same."""
+    light(triangle_app, "lp1")
+    current(triangle_app).add_service(Service("svcAC", "rA", "rC", 100.0))
+    call_tool(triangle_app, "inject_failure", asset_ids=["f_omsAB"])
+    costs = [call_tool(triangle_app, "evaluate_objective")]
+    costs += [c["cost_vector"] for c in call_tool(
+        triangle_app, "route_service", service_id="svcAC")["candidates"]]
+    assert len(costs) > 1
+    assert all(isinstance(value, (int, float)) for cost in costs for value in cost.values())
 
 
 def test_the_breakdown_by_element_is_valid_json(span_app):

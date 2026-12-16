@@ -86,3 +86,20 @@ def test_reroute_service_counts_the_protection_reservation(app):
     [warning] = out["warnings"]
     for part in ("ip-lpAB", "protection", "200", "150", "350", "300"):
         assert part in warning
+
+
+def test_traffic_the_other_way_does_not_fill_a_link(app):
+    """Each direction has the lightpath's full rate."""
+    n = current(app)
+    n.add_service(Service("there", "rA", "rB", 200.0, working_path=("ip-lpAB",)))
+    n.add_service(Service("back", "rB", "rA", 200.0))
+    out = call_tool(app, "reroute_service", service_id="back", ip_path=["ip-lpAB"])
+    assert out["warnings"] == []
+    assert _ip_links(app)["ip-lpAB"]["load_from"] == {"rA": 200.0, "rB": 200.0}
+
+
+def test_reroute_service_names_the_overloaded_direction(app):
+    current(app).add_service(Service("big", "rB", "rA", 500.0))
+    [warning] = call_tool(app, "reroute_service", service_id="big",
+                          ip_path=["ip-lpAB"])["warnings"]
+    assert "from 'rB'" in warning

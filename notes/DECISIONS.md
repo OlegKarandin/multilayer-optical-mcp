@@ -7,12 +7,14 @@ one repository. The plans, designs and logs named as sources were removed on 202
 still in the simulator's git history (its notes say how to read them)._
 
 ## Decisions in force
+- 2026-12-16 — The server moves to simulator v0.3.0; the storm benchmark stays on v0.2.3 with the server as it was
+  (commit `4a53150`). It replaces "stay on v0.2.3" of the same day. Why: the benchmark's saved networks and results
+  belong to v0.2.3, the fixes are wanted here. Source: user; the pinned commit is Claude's choice, it is what the
+  benchmark's GitHub tests installed.
 - 2026-12-16 — Every tool will return an error record for an unknown name instead of raising, but only when work on the
   client resumes, because the client sees the change. Source: user.
 - 2026-12-16 — `master` no longer requires signed commits. Why: local commits are unsigned, so every push had to bypass
   the rule. Source: user.
-- 2026-12-16 — Stay on simulator v0.2.3 for now, known wrong answers included (listed in `CLAUDE.md`). Why: moving means
-  rebuilding the client's saved networks and rerunning its benchmark. Source: user ("Version B for now").
 - 2026-12-16 — A plan is rejected if any step on the way breaks something, even if the end state is fine. Why: it
   protects live traffic; light the replacement first. Source: user.
 - 2026-12-16 — `commit_plan` validates the plan again by itself. Why: the network may have changed since the last

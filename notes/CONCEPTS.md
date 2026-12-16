@@ -3,14 +3,14 @@
 _Each term once, alphabetical: what is specific to the server, or needed to read its tools. Network terms
 (lightpath, OMS, GSNR, margin, SRLG, exposure, disjointness, grooming ...) are in the
 [simulator's CONCEPTS.md](https://github.com/OlegKarandin/multilayer-optical-network/blob/master/notes/CONCEPTS.md).
-Examples use the `german_17` network of the pinned simulator v0.2.3: 46 lightpaths, 88 services, 26 of them
-protected (measured 2026-12-16). The simulator's own notes describe a newer version with 23 lightpaths._
+Examples use the `german_17` network of the pinned simulator v0.3.0: 23 lightpaths, 88 services, 26 of them
+protected (measured 2026-12-16)._
 
 ## Avoid
 **What it is:** what a route must stay clear of: `{"assets": [...], "srlgs": [...], "risk_groups": [...]}`. It is a
 different question from a disjointness basis, which only says what two paths may not share with each other.
-**Example:** with one fibre between sites 0 and 1 failed, `route_service` for service d0000 still offered one new
-lightpath over it; with that fibre in `avoid`, none (measured).
+**Example:** 3 of the 10 options `route_service` gives for service d0000 cross the line between sites 0 and 1; with
+its fibre `fiber_0_1_0` in `avoid`, none of 8 do. Failed assets are avoided without being named (measured).
 **Where:** argument `avoid` of `route_service` and `compute_restoration`; `constraints["avoid"]` of
 `compute_paths`, `compute_disjoint_paths` and each `solve_rsa` demand.
 
@@ -64,7 +64,7 @@ contributed and names the limiting one, here `amp_0_1_0`.
 
 ## Simulator pin
 **What it is:** the exact simulator version the server installs, written as a git tag.
-**Example:** `multilayer-optical-network @ git+...@v0.2.3`.
+**Example:** `multilayer-optical-network @ git+...@v0.3.0`.
 **Where:** `pyproject.toml`.
 
 ## Snapshot id
