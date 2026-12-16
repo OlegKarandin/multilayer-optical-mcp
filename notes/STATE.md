@@ -15,18 +15,16 @@ multilayer-optical-network       simulator (local folder: multilayer-optical-mcp
 ```
 
 ## Now
-- Branch `simulator-0.3.0`, not merged: the server on simulator v0.3.0. Load and overload warnings are per direction, a
+- The server runs on simulator v0.3.0 (since 2026-12-16). Load and overload warnings are per direction, a
   channel counts as taken on the return lines too, and the check of single changes uses the simulator's own comparison
   with older damage. Every tool answers an unknown name with an error record. Tool descriptions follow.
-- `master` is still on v0.2.3.
+- The storm benchmark keeps commit `4a53150`, on simulator v0.2.3; its GitHub tests and README install exactly that one.
 
 ## Next
-1. Push the storm benchmark's pin (its branch `pin-tool-server`): until then its GitHub tests install the newest server.
-2. Then merge and push this branch, and reinstall the server from `master` in its conda env.
-3. Not scheduled: a telemetry tool; naming which channel caused a margin loss.
+Not scheduled: a telemetry tool; naming which channel caused a margin loss.
 
 ## Waiting for the user
-1. Merge and push, in the order above? Recommended.
+Nothing.
 
 ## How to run and check
 - Tests: `conda run -n multilayer-optical-mcp-server python -m pytest tests/`: 148 passed, 1 skipped, 25 s (measured
