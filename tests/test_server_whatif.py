@@ -20,6 +20,23 @@ def test_compute_qot_rejects_two_channels_on_one_frequency(span_app):
                   mode_id=LOWEST_MODE, loading_channels=[channel(FREQ), channel(FREQ)])
 
 
+def test_compute_qot_answers_for_the_channel_it_is_asked_about(span_app):
+    """Without center_freq_hz it is the first listed channel in mode_id."""
+    freqs = [FREQ + i * 100e9 for i in range(5)]
+
+    def gsnr(order, **kwargs):
+        return call_tool(span_app, "compute_qot", oms_sequence=["omsAB"], direction="forward",
+                         mode_id=LOWEST_MODE, loading_channels=[channel(f) for f in order],
+                         **kwargs)["gsnr_db"]
+
+    edge, middle = (gsnr(freqs, center_freq_hz=f) for f in (freqs[0], freqs[2]))
+    assert edge != middle
+    assert gsnr(freqs[::-1], center_freq_hz=freqs[2]) == middle
+    assert gsnr(freqs) == edge
+    with pytest.raises(ValueError, match="no channel at"):
+        gsnr(freqs, center_freq_hz=FREQ + 900e9)
+
+
 def test_margin_threshold_sweep_lists_lightpaths_below_the_threshold(span_app):
     light(span_app, "lp1")
     margin = current(span_app).get_qot_state("lp1").margin_db

@@ -444,10 +444,17 @@ def build_app(*, model: NetworkModel | None = None,
         direction: str,
         mode_id: str,
         loading_channels: list[dict],
+        center_freq_hz: float | None = None,
     ) -> dict:
-        """Propagate a loading state through the GNPy model and return per-channel QoT.
+        """Signal quality (QoT) of ONE channel on a path, with other channels lit
+        beside it.
 
-        loading_channels: list of {center_freq_hz, slot_width_hz, power_dbm, mode_id}.
+        loading_channels: every channel on the path, as a list of {center_freq_hz,
+        slot_width_hz, mode_id, power_dbm (optional: default launch power)}.
+        center_freq_hz: which of them to answer for, exactly as listed. Without it
+        the answer is for the first listed channel whose mode is mode_id, so the
+        order of the list matters.
+        mode_id: the mode that channel is judged in.
         direction: "forward" or "backward".
         """
         state, rid = _compute_qot(
@@ -457,6 +464,7 @@ def build_app(*, model: NetworkModel | None = None,
             direction=Direction(direction),
             mode_id=mode_id,
             loading=_single_path_loading(loading_channels),
+            center_freq_hz=center_freq_hz,
         )
         return _json_safe({
             "gsnr_db": state.gsnr_db,
