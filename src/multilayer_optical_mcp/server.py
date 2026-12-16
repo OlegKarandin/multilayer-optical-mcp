@@ -11,7 +11,7 @@ have the same name as the function they call.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from mcp.server import MCPServer
 
@@ -61,6 +61,7 @@ from multilayer_optical_network.model.spectrum import (
     SpectrumGrid, check_spectrum_feasibility as _check_spectrum_feasibility,
 )
 from multilayer_optical_network.model.validate import (
+    Violation, ViolationType,
     recompute_if_possible as _recompute_if_possible, validate_plan as _validate_plan,
 )
 from multilayer_optical_network.model.views import (
@@ -183,35 +184,67 @@ def _occupied_slot_error(
     }
 
 
-# Violations that refuse a single-change tool call: damage to something other
-# than what the caller asked to change. mode_infeasible and dropped_traffic are
-# left out because they are the expected effect of the change itself (lighting a
-# lightpath that is infeasible today, tearing down one that carries traffic);
-# the tools report those through `warnings` and `affected_services`.
-_BLOCKING_VIOLATION_TYPES = frozenset({
-    "disjointness_collapse", "ip_link_overload", "protection_oversubscribed",
-    "protection_not_viable", "spectrum_clash", "invalid_plan",
-})
+def _shortfall_gbps(v: Violation) -> float:
+    """How much capacity is missing, for the violations that have a size."""
+    if v.type is ViolationType.PROTECTION_NOT_VIABLE:
+        return v.detail["demand_gbps"] - v.detail["protection_capacity_gbps"]
+    return v.detail.get("offload_gbps", v.detail.get("overflow_gbps", 0.0))
 
 
-def _reject_if_invalid(
-    model: NetworkModel, op: PlanOp, results: QoTResultStore, *, own_ip_links: frozenset,
+def _reject_if_harmful(
+    model: NetworkModel, op: PlanOp, results: QoTResultStore, *,
+    lightpath_id: str, own_ip_links: frozenset,
 ) -> dict | None:
-    """Replay `op` as a one-op plan on a clone. Returns the validation report if
-    it has a blocking violation, else None.
+    """Replay `op`, a change to one lightpath, on a clone. Returns the validation
+    report if the change does new harm to anything else, else None.
 
-    `own_ip_links` are the IP links bound to the lightpath being changed. An
-    overload there does not block: capacity follows the mode, so it is a direct
-    effect of the change. An overload on any other link does block."""
+    New: the same kind of violation was not there for the same asset before the
+    change, or it was and more capacity is missing now. In the returned report
+    `violations` holds what is new and `pre_existing` the rest.
+
+    Not harm to others, so never a reason to refuse:
+    - the changed lightpath not working in its mode, its own IP links
+      (`own_ip_links`) overloaded, and the loss of traffic routed over them;
+    - too little capacity on a link that was down before: some is better than none."""
     try:
+        before = _validate_plan(model, Plan(ops=()), store=results).violations
         report = _validate_plan(model, Plan(ops=(op,)), store=results)
     except Exception as exc:
         return _invalid_plan_report(exc)
-    for v in report.violations:
-        own_overload = v.type.value == "ip_link_overload" and v.asset_id in own_ip_links
-        if v.type.value in _BLOCKING_VIOLATION_TYPES and not own_overload:
-            return validation_report_dict(report)
-    return None
+
+    old_shortfall = {(v.type, v.asset_id): _shortfall_gbps(v) for v in before}
+    infeasible_before = {v.asset_id for v in before if v.type is ViolationType.MODE_INFEASIBLE}
+    # With two lightpaths on one wavelength the simulator does not judge signal
+    # quality or capacity at all, so for those "new" would mean nothing.
+    clash_before = any(v.type is ViolationType.SPECTRUM_CLASH for v in before)
+
+    def is_new(v: Violation) -> bool:
+        key = (v.type, v.asset_id)
+        return key not in old_shortfall or _shortfall_gbps(v) > old_shortfall[key]
+
+    def harms_others(v: Violation) -> bool:
+        if v.type in (ViolationType.INVALID_PLAN, ViolationType.SPECTRUM_CLASH,
+                      ViolationType.DISJOINTNESS_COLLAPSE):
+            return True
+        if clash_before:
+            return False
+        if v.type is ViolationType.MODE_INFEASIBLE:
+            return v.asset_id != lightpath_id
+        if v.type is ViolationType.DROPPED_TRAFFIC:
+            svc = model.get_service(v.asset_id)
+            return not own_ip_links & {*svc.working_path, *svc.protection_path}
+        if v.type in (ViolationType.IP_LINK_OVERLOAD, ViolationType.PROTECTION_OVERSUBSCRIBED):
+            if v.type is ViolationType.IP_LINK_OVERLOAD and v.asset_id in own_ip_links:
+                return False
+            carrier = model.get_ip_link_lightpath_id(v.asset_id)  # None: the link is new
+            return carrier is not None and carrier not in infeasible_before
+        return True
+
+    new = tuple(v for v in report.violations if is_new(v))
+    if not any(harms_others(v) for v in new):
+        return None
+    old = tuple(v for v in report.violations if not is_new(v))
+    return validation_report_dict(replace(report, violations=new, pre_existing=old))
 
 
 def _recompute_and_report_qot(
@@ -859,8 +892,8 @@ def build_app(*, model: NetworkModel | None = None,
             ip_link=None if ip_link is None else IPLink(
                 id=ip_link["id"], a_router=ip_link["a_router"],
                 z_router=ip_link["z_router"], lightpath_id=lightpath["id"]))
-        rejection = _reject_if_invalid(
-            model, op, results,
+        rejection = _reject_if_harmful(
+            model, op, results, lightpath_id=op.lightpath.id,
             own_ip_links=frozenset({op.ip_link.id}) if op.ip_link else frozenset())
         if rejection is not None:
             return rejection
@@ -900,7 +933,8 @@ def build_app(*, model: NetworkModel | None = None,
             affected_services.append(
                 {"service_id": svc.id, "demand_gbps": svc.demand_gbps, "legs": legs})
         op = TeardownLightpath(lightpath_id=lightpath_id)
-        rejection = _reject_if_invalid(model, op, results, own_ip_links=ip_link_ids)
+        rejection = _reject_if_harmful(
+            model, op, results, lightpath_id=lightpath_id, own_ip_links=ip_link_ids)
         if rejection is not None:
             rejection["affected_services"] = affected_services
             return rejection
@@ -927,7 +961,8 @@ def build_app(*, model: NetworkModel | None = None,
             own_ip_links = frozenset(model.ip_links_for_lightpath(lightpath_id))
         except KeyError:
             own_ip_links = frozenset()  # unknown lightpath: rejected below as invalid_plan
-        rejection = _reject_if_invalid(model, op, results, own_ip_links=own_ip_links)
+        rejection = _reject_if_harmful(
+            model, op, results, lightpath_id=lightpath_id, own_ip_links=own_ip_links)
         if rejection is not None:
             return rejection
         _apply_op(model, op)

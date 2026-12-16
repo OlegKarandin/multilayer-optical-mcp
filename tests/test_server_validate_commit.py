@@ -1,9 +1,12 @@
 """The tools that change the network (provision, teardown, set mode) and the
 validate, commit and reconcile tools. reroute_service is in test_server_ip_layer.py."""
+from dataclasses import replace
+
 import pytest
 
 from multilayer_optical_mcp import server
 from multilayer_optical_mcp.server import build_app
+from multilayer_optical_network.model.assets import Lightpath
 from multilayer_optical_network.model.ip_assets import Service
 from multilayer_optical_network.model.qot import QoTState
 from tests.conftest import FREQ, HIGHEST_MODE, LOWEST_MODE, call_tool, current, light, provision
@@ -109,6 +112,122 @@ def test_set_modulation_format_may_overload_its_own_link(span_app):
     out = call_tool(span_app, "set_modulation_format", lightpath_id="lp1", mode_id=LOWEST_MODE)
     assert out["mode_id"] == LOWEST_MODE
     assert current(span_app).get_lightpath("lp1").mode_id == LOWEST_MODE
+
+
+# ------------------- what refuses a single change: new harm to something else
+
+SINGLE_CHANGES = {
+    "provision_lightpath": {"lightpath": {"id": "lpNew", "oms_sequence": ["omsAB"],
+                                          "mode_id": LOWEST_MODE, "center_freq_hz": 193.6e12}},
+    "set_modulation_format": {"lightpath_id": "lpAB", "mode_id": HIGHEST_MODE},
+    "teardown_lightpath": {"lightpath_id": "lpAB"},
+}
+
+
+def _types(violations):
+    return {(v["type"], v["asset_id"]) for v in violations}
+
+
+def _leave_margin(app, lp_id, margin_db):
+    """Leave lp_id this much margin, by raising the network's design margin."""
+    n = current(app)
+    st = n.get_qot_state(lp_id)
+    n.design_margin_db += st.margin_db - margin_db
+    n.set_qot_state(lp_id, replace(st, margin_db=margin_db))
+
+
+@pytest.mark.parametrize("tool", SINGLE_CHANGES)
+def test_older_damage_elsewhere_does_not_refuse_a_change(lit_triangle_app, tool):
+    app = lit_triangle_app
+    light(app, "lpAB2", freq=193.8e12)
+    n = current(app)
+    n.add_service(Service("down", "rA", "rC", 10.0, working_path=("ip-lpAC",)))
+    n.add_service(Service("unprotected", "rA", "rB", 10.0, working_path=("ip-lpAB2",),
+                          protection_path=("ip-lpAC", "ip-lpCB")))
+    call_tool(app, "inject_failure", asset_ids=["f_omsAC"])
+    assert "ok" not in call_tool(app, tool, **SINGLE_CHANGES[tool])
+
+
+def test_a_change_that_takes_down_a_neighbour_is_refused(lit_triangle_app):
+    """The new channel's interference costs lpAB its last margin. The report keeps
+    the older damage apart."""
+    app = lit_triangle_app
+    light(app, "lpAB2", freq=193.8e12)  # GNPy needs two carriers: without it lpAB has a stand-in
+    current(app).add_service(Service("svcAB", "rA", "rB", 10.0, working_path=("ip-lpAB",)))
+    current(app).add_service(Service("svcAC", "rA", "rC", 10.0, working_path=("ip-lpAC",)))
+    call_tool(app, "inject_failure", asset_ids=["f_omsAC"])
+    _leave_margin(app, "lpAB", 1e-5)
+    out = provision(app, "lpNew", freq=FREQ + 300e9)
+    assert out["ok"] is False
+    assert {("mode_infeasible", "lpAB"), ("dropped_traffic", "svcAB")} <= _types(out["violations"])
+    assert _types(out["pre_existing"]) == {("mode_infeasible", "lpAC"), ("dropped_traffic", "svcAC")}
+    assert "lpNew" not in _lightpath_ids(app)
+
+
+def test_an_already_dead_neighbour_does_not_refuse_a_change(span_app):
+    """Its margin falls further, but it carries nothing either way."""
+    light(span_app, "lp1")
+    _leave_margin(span_app, "lp1", -1.0)
+    assert provision(span_app, "lp2", freq=FREQ + 300e9)["lightpath_id"] == "lp2"
+
+
+def test_set_modulation_format_may_drop_its_own_traffic(span_app):
+    light(span_app, "lp1", mode=LOWEST_MODE)
+    current(span_app).add_service(
+        Service("svc1", "rA", "rB", 10.0, working_path=("ip-lp1",)))
+    _leave_margin(span_app, "lp1", 1.0)
+    out = call_tool(span_app, "set_modulation_format", lightpath_id="lp1", mode_id=HIGHEST_MODE)
+    assert out["mode_feasible"] is False
+    routing = call_tool(span_app, "simulate_ip_routing")
+    assert [s["service_id"] for s in routing["dropped"]["services"]] == ["svc1"]
+
+
+def _share_lp1(app):
+    """150G works on lp1 and 200G is protected on it: more than the lowest mode carries."""
+    light(app, "lp1", mode=HIGHEST_MODE)
+    light(app, "lp2", freq=193.8e12)
+    n = current(app)
+    n.add_service(Service("works", "rA", "rB", 150.0, working_path=("ip-lp1",)))
+    n.add_service(Service("protected", "rA", "rB", 200.0, working_path=("ip-lp2",),
+                          protection_path=("ip-lp1",)))
+    return {"lightpath_id": "lp1", "mode_id": LOWEST_MODE}
+
+
+def test_a_downshift_may_not_take_reserved_protection_capacity(span_app):
+    """Unlike plain overload, this counts on its own link too: it harms the service
+    that reserved the capacity."""
+    out = call_tool(span_app, "set_modulation_format", **_share_lp1(span_app))
+    assert _types(out["violations"]) == {("protection_oversubscribed", "ip-lp1")}
+
+
+def test_a_downshift_may_revive_a_link_that_stays_too_small(span_app):
+    """Some capacity is better than the none it had, so a repair is not refused."""
+    downshift = _share_lp1(span_app)
+    _leave_margin(span_app, "lp1", -1.0)
+    out = call_tool(span_app, "set_modulation_format", **downshift)
+    assert out["mode_feasible"] is True
+
+
+def test_making_an_older_overload_worse_is_refused(lit_triangle_app):
+    n = current(lit_triangle_app)
+    n.add_service(Service("big", "rA", "rC", 350.0, working_path=("ip-lpAC",)))
+    n.add_service(Service("svc", "rA", "rB", 100.0, working_path=("ip-lpAB",),
+                          protection_path=("ip-lpAC", "ip-lpCB")))
+    out = call_tool(lit_triangle_app, "teardown_lightpath", lightpath_id="lpAB")
+    [worse] = out["violations"]
+    assert (worse["type"], worse["asset_id"]) == ("ip_link_overload", "ip-lpAC")
+    assert worse["offload_gbps"] == 150.0  # 50 before
+
+
+def test_a_standing_spectrum_clash_can_be_torn_down(lit_triangle_app):
+    """The simulator judges no signal quality while a clash stands, so what it finds
+    once the clash is gone is not new."""
+    app = lit_triangle_app
+    current(app).add_service(Service("unprotected", "rA", "rB", 10.0, working_path=("ip-lpAB",),
+                                     protection_path=("ip-lpAC", "ip-lpCB")))
+    current(app).add_lightpath(Lightpath("clash", ("omsAB",), LOWEST_MODE, FREQ))
+    call_tool(app, "inject_failure", asset_ids=["f_omsAC"])
+    assert call_tool(app, "teardown_lightpath", lightpath_id="clash")["torn_down"] == "clash"
 
 
 # ------------------------------------------- validate_plan, commit_plan, reconcile
