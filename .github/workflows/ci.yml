@@ -23,6 +23,10 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v
 
+      # The tests import src/, so start the installed package separately.
+      - name: Check the installed package
+        run: multilayer-optical-mcp --help
+
   lint:
     runs-on: ubuntu-latest
     steps:

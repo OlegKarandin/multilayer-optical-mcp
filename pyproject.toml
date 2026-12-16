@@ -26,6 +26,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Test this checkout, not a copy of the server installed in the environment.
+pythonpath = ["src"]
 addopts = "-ra --strict-markers"
 
 [tool.ruff.lint.per-file-ignores]
