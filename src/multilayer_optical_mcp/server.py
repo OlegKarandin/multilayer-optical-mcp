@@ -152,6 +152,29 @@ def _risk_group_dict(rg) -> dict:
 # ---------------------------- checks and reports for the single-change tools
 # (provision_lightpath, teardown_lightpath, set_modulation_format, reroute_service)
 
+# Far above floating-point rounding (under 1 Hz), far below the 100 GHz grid.
+_GRID_TOLERANCE_HZ = 1e6
+
+
+def _off_grid_error(grid: SpectrumGrid, center_freq_hz: float) -> dict | None:
+    """Typed error if center_freq_hz is not the centre of a grid channel. The
+    simulator's slot_of rounds, so it only objects outside the band."""
+    try:
+        nearest = grid.freq(grid.slot_of(center_freq_hz))
+    except ValueError as exc:
+        detail = str(exc)
+    else:
+        if abs(center_freq_hz - nearest) <= _GRID_TOLERANCE_HZ:
+            return None
+        detail = (f"frequency {center_freq_hz:.0f} Hz is between grid channels; "
+                  f"the nearest is {nearest:.0f} Hz")
+    return {
+        "error": "off_grid_frequency",
+        "detail": detail,
+        "center_freq_hz": center_freq_hz,
+    }
+
+
 def _occupied_slot_error(
     model: NetworkModel, oms_sequence: tuple, center_freq_hz: float,
 ) -> dict | None:
@@ -159,14 +182,10 @@ def _occupied_slot_error(
     the path; None if it is free. Existing off-grid lightpaths are skipped
     (build_spectrum_state would raise on them): they are not this request's fault."""
     grid = SpectrumGrid.default()
-    try:
-        slot = grid.slot_of(center_freq_hz)
-    except ValueError as exc:
-        return {
-            "error": "off_grid_frequency",
-            "detail": str(exc),
-            "center_freq_hz": center_freq_hz,
-        }
+    error = _off_grid_error(grid, center_freq_hz)
+    if error is not None:
+        return error
+    slot = grid.slot_of(center_freq_hz)
     requested = set(oms_sequence)
     clashes: dict[str, list[str]] = {}
     for lp in model.list_lightpaths():
@@ -746,6 +765,9 @@ def build_app(*, model: NetworkModel | None = None,
         Returns typed per-OMS clashes when not. slot_width is the fixed grid
         spacing (100 GHz)."""
         grid = SpectrumGrid.default()
+        error = _off_grid_error(grid, center_freq_hz)
+        if error is not None:
+            return error
         slot = grid.slot_of(center_freq_hz)
         res = _check_spectrum_feasibility(snapshots.current(), tuple(path), slot, grid=grid)
         return feasibility_result_dict(res)

@@ -1,14 +1,17 @@
 """The tools that change the network (provision, teardown, set mode) and the
 validate, commit and reconcile tools. reroute_service is in test_server_ip_layer.py."""
+import json
 from dataclasses import replace
 
 import pytest
 
 from multilayer_optical_mcp import server
 from multilayer_optical_mcp.server import build_app
+from multilayer_optical_network.data import reference_state
 from multilayer_optical_network.model.assets import Lightpath
 from multilayer_optical_network.model.ip_assets import Service
 from multilayer_optical_network.model.qot import QoTState
+from multilayer_optical_network.model.spectrum import SpectrumGrid
 from tests.conftest import FREQ, HIGHEST_MODE, LOWEST_MODE, call_tool, current, light, provision
 
 INTERNAL_ERROR = "unexpected internal error"
@@ -39,12 +42,26 @@ def test_provision_rejects_a_spectrum_clash(span_app):
     assert _lightpath_ids(span_app) == {"lp1"}
 
 
-def test_provision_rejects_an_off_grid_frequency(span_app):
-    out = provision(span_app, "lp1", freq=210e12)
+@pytest.mark.parametrize("freq", [210e12, FREQ + 30e9], ids=["out of band", "between channels"])
+def test_an_off_grid_frequency_is_a_typed_error(span_app, freq):
+    out = provision(span_app, "lp1", freq=freq)
     assert out["error"] == "off_grid_frequency"
-    assert out["center_freq_hz"] == 210e12
+    assert out["center_freq_hz"] == freq
     assert "detail" in out
     assert _lightpath_ids(span_app) == set()
+    assert call_tool(span_app, "check_spectrum_feasibility", path=["omsAB"],
+                     center_freq_hz=freq) == out
+
+
+def test_every_grid_frequency_is_accepted_despite_rounding(span_app):
+    grid = SpectrumGrid.default()
+    state = json.loads(reference_state("german_17").read_text(encoding="utf-8"))
+    freqs = {lp["center_freq_hz"] for lp in state["lightpaths"]}
+    for slot in range(grid.num_slots):
+        freqs |= {grid.freq(slot), (191.4 + slot * 0.1) * 1e12}  # THz, off by a fraction of a Hz
+    for freq in freqs:
+        assert call_tool(span_app, "check_spectrum_feasibility", path=["omsAB"],
+                         center_freq_hz=freq) == {"feasible": True, "clashes": []}
 
 
 def test_provision_warns_when_the_margin_is_negative(span_app):
