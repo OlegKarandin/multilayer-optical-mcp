@@ -75,6 +75,7 @@ def test_the_status_shows_a_cut_and_the_traffic_lost(lit_triangle_app):
 def test_the_status_lists_what_could_not_be_computed(real_app, monkeypatch):
     def fails(**_):
         raise ValueError("math domain error")
+    call_tool(real_app, "measure_lightpaths")       # the other two have a result by now
     real_app._real.set_extra_loss({"f_omsAB": 3.0})
     monkeypatch.setattr(adapter, "gated_qot", fails)
     assert call_tool(real_app, "get_real_status")["unread_lightpaths"] == ["lpAB"]
@@ -127,7 +128,8 @@ def test_a_cut_and_its_repair(real_app):
     assert readings(real_app) == pytest.approx(before, abs=1e-9)
 
 
-@pytest.mark.parametrize("loss", [-1.0, float("nan"), 40.1])
+@pytest.mark.parametrize("loss", [
+    -1.0, float("nan"), 40.1, pytest.param(10**400, id="huge")])
 def test_a_bad_loss_changes_nothing(real_app, loss):
     before = readings(real_app)
     out = call_tool(real_app, "real_set_extra_loss",
