@@ -59,6 +59,20 @@ def test_an_unknown_name_gets_an_error_record(app, tool, args, kind):
     assert not any(names for change in diff.values() for names in change.values())
 
 
+@pytest.mark.parametrize("tool, args, kind", [
+    ("measure_lightpaths", {"lightpath_ids": ["lpAB", "typo"]}, "lightpath"),
+    ("real_set_extra_loss", {"extra_loss_db": {"f_omsAB": 3.0, "typo": 3.0}}, "fiber"),
+    ("real_fail", {"asset_ids": ["f_omsAB", "typo"]}, "asset"),
+    ("real_repair", {"asset_ids": ["f_omsAC", "typo"]}, "asset"),
+])
+def test_an_unknown_name_changes_nothing_in_the_real_network(real_app, tool, args, kind):
+    call_tool(real_app, "real_fail", asset_ids=["f_omsAC"])
+    before = [call_tool(real_app, t) for t in ("measure_lightpaths", "get_real_status")]
+    assert call_tool(real_app, tool, **args) == {
+        "error": "unknown_name", "kind": kind, "names": ["typo"]}
+    assert before == [call_tool(real_app, t) for t in ("measure_lightpaths", "get_real_status")]
+
+
 def test_whatif_sensitivity_checks_its_names(app):
     snap = call_tool(app, "snapshot_create")["id"]
     out = call_tool(app, "whatif_sensitivity", state_a=snap, state_b=snap,
