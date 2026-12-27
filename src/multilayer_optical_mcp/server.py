@@ -59,7 +59,7 @@ from multilayer_optical_network.model.plan import (
 )
 from multilayer_optical_network.model.qot_results import HarvestCache, QoTResultStore
 from multilayer_optical_network.model.real_network import (
-    RealNetwork, UnknownName, load_real_network, sync_failures as _sync_failures,
+    BadLoss, RealNetwork, UnknownName, load_real_network, sync_failures as _sync_failures,
 )
 from multilayer_optical_network.model.restoration import compute_restoration as _compute_restoration
 from multilayer_optical_network.model.route_service import route_service as _route_service
@@ -1313,6 +1313,46 @@ def build_app(*, model: NetworkModel | None = None,
         done = _sync_failures(snapshots.current(), real, store=results)
         return {"added": list(done.added), "cleared": list(done.cleared),
                 "skipped": list(done.skipped)}
+
+    if not real_controls:
+        return app
+
+    @tool
+    def real_set_extra_loss(extra_loss_db: dict[str, float]) -> dict:
+        """Test control: not for the client that works on the network. Set hidden extra loss
+        on fibers of the real network. It lowers the measured signals; neither the model nor
+        get_real_status shows where it is.
+
+        extra_loss_db: {fiber id: dB}. Each value is the total extra loss of that fiber, not
+        a change, so repeating a call does nothing more; 0 takes the loss away; other fibers
+        keep theirs. From 0 to 40 dB; for a break use real_fail.
+
+        Returns {"set": {fiber id: dB}}. Refused, changing nothing, if one entry is wrong:
+        {"error": "bad_value", "names": [fiber ids], "detail"} for a value out of range."""
+        try:
+            real.set_extra_loss(extra_loss_db)
+        except BadLoss as exc:
+            return {"error": "bad_value", "names": list(exc.names), "detail": str(exc)}
+        return {"set": extra_loss_db}
+
+    @tool
+    def real_fail(asset_ids: list[str]) -> dict:
+        """Test control: not for the client that works on the network. Break assets of the
+        real network. Every lightpath that needs one goes down, and get_real_status shows it;
+        the model learns of it only through sync_failures.
+
+        asset_ids: as in inject_failure. One unknown name refuses the call and changes
+        nothing. Returns {"failed": [ids]}, a site as its ROADM."""
+        return {"failed": list(real.fail(asset_ids))}
+
+    @tool
+    def real_repair(asset_ids: list[str]) -> dict:
+        """Test control: not for the client that works on the network. Mend broken assets of
+        the real network. Extra loss from real_set_extra_loss stays.
+
+        asset_ids: as in inject_failure. One unknown name refuses the call and changes
+        nothing. Returns {"repaired": [ids]}: those that were broken."""
+        return {"repaired": list(real.repair(asset_ids))}
 
     return app
 

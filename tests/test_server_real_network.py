@@ -98,3 +98,40 @@ def test_sync_makes_the_model_avoid_the_cut(real_app):
     real_app._real.repair(["f_omsAB"])
     assert call_tool(real_app, "sync_failures")["cleared"] == ["f_omsAB"]
     assert call_tool(real_app, "simulate_ip_routing")["dropped"]["down_links"] == []
+
+
+# ------------------------------------------------------------------ controls
+
+def test_the_controls_exist_with_their_switch(real_app):
+    assert {n for n in tool_names(real_app) if n.startswith("real_")} == {
+        "real_set_extra_loss", "real_fail", "real_repair"}
+
+
+def test_extra_loss_lowers_the_reading_and_not_the_model(real_app):
+    model_before = call_tool(real_app, "get_lightpaths")
+    before = readings(real_app)
+    assert call_tool(real_app, "real_set_extra_loss", extra_loss_db={"f_omsAB": 3.0}) == {
+        "set": {"f_omsAB": 3.0}}
+    after = readings(real_app)
+    assert after["lpAB"] < before["lpAB"] - 0.1
+    assert (after["lpAC"], after["lpCB"]) == (before["lpAC"], before["lpCB"])
+    assert call_tool(real_app, "get_lightpaths") == model_before
+
+
+def test_a_cut_and_its_repair(real_app):
+    before = readings(real_app)
+    assert call_tool(real_app, "real_fail", asset_ids=["f_omsAB"]) == {"failed": ["f_omsAB"]}
+    assert readings(real_app)["lpAB"] is None
+    assert call_tool(real_app, "real_repair", asset_ids=["f_omsAB", "f_omsAC"]) == {
+        "repaired": ["f_omsAB"]}
+    assert readings(real_app) == pytest.approx(before, abs=1e-9)
+
+
+@pytest.mark.parametrize("loss", [-1.0, float("nan"), 40.1])
+def test_a_bad_loss_changes_nothing(real_app, loss):
+    before = readings(real_app)
+    out = call_tool(real_app, "real_set_extra_loss",
+                    extra_loss_db={"f_omsAC": 3.0, "f_omsAB": loss})
+    assert (out["error"], out["names"]) == ("bad_value", ["f_omsAB"])
+    assert "40 dB" in out["detail"]
+    assert readings(real_app) == before
