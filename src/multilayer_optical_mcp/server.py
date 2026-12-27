@@ -33,7 +33,8 @@ from multilayer_optical_network.model.allocation import (
 )
 from multilayer_optical_network.model.assets import Direction, Lightpath
 from multilayer_optical_network.model.commit import (
-    CommitResult, commit_plan as _commit_plan, reconcile as _reconcile,
+    CommitResult, commit_plan as _commit_plan, full_actuator as _full_actuator,
+    reconcile as _reconcile,
 )
 from multilayer_optical_network.model.exposure import (
     BASES, LEVELS, compute_exposure as _compute_exposure,
@@ -52,14 +53,16 @@ from multilayer_optical_network.model.network import NetworkModel
 from multilayer_optical_network.model.objective import evaluate_objective as _evaluate_objective
 from multilayer_optical_network.model.optical_network import two_way_lines as _two_way_lines
 from multilayer_optical_network.model.plan import (
-    Plan, PlanError, PlanOp, ProvisionLightpath, SetModulationFormat, TeardownLightpath,
+    Plan, PlanError, PlanOp, ProvisionLightpath, RerouteService, SetModulationFormat,
+    TeardownLightpath,
     apply_op as _apply_op,
     plan_from_dict as _plan_from_dict,
     service_oms_sequence as _service_oms_sequence,
 )
 from multilayer_optical_network.model.qot_results import HarvestCache, QoTResultStore
 from multilayer_optical_network.model.real_network import (
-    BadLoss, RealNetwork, UnknownName, load_real_network, sync_failures as _sync_failures,
+    BadLoss, RealNetwork, UnknownName, both_networks as _both_networks, load_real_network,
+    sync_failures as _sync_failures,
 )
 from multilayer_optical_network.model.restoration import compute_restoration as _compute_restoration
 from multilayer_optical_network.model.route_service import route_service as _route_service
@@ -490,6 +493,23 @@ def build_app(*, model: NetworkModel | None = None,
                             "names": list(exc.names)}
         return app.tool()(run_alone)
 
+    # One step of a plan, on the model and, if there is one, on the real network before it.
+    actuator = _full_actuator if real is None else _both_networks(real)
+
+    def check_live(live: bool) -> None:
+        if live and real is None:
+            raise _BadInput("there is no real network", error="no_real_network")
+
+    def change(model: NetworkModel, op: PlanOp, live: bool) -> None:
+        """Carry out a change that the model accepts, with `live` in both networks."""
+        if not live:
+            _apply_op(model, op)
+            return
+        try:
+            actuator(model, op)
+        except PlanError as exc:
+            raise _BadInput(str(exc), error="real_network_refused", reason=str(exc)) from exc
+
     @tool
     def get_transceiver_modes() -> list[dict]:
         """Return all known transceiver modes with their bitrate and GSNR thresholds."""
@@ -688,7 +708,8 @@ def build_app(*, model: NetworkModel | None = None,
         return ip_routing_result_dict(_simulate_ip_routing(snapshots.current()))
 
     @tool
-    def reroute_service(service_id: str, ip_path: list[str], which: str = "working") -> dict:
+    def reroute_service(service_id: str, ip_path: list[str], which: str = "working",
+                        live: bool = False) -> dict:
         """Move a service onto a different sequence of IP links. `which` is the path to
         move: "working" (default) or "protection". Raises if the links do not connect
         the service's two routers. Changes the current
@@ -701,17 +722,26 @@ def build_app(*, model: NetworkModel | None = None,
         - which="protection": the same, counting working traffic plus all capacity
           reserved for protection on the link.
         - the working and protection paths are no longer physically disjoint, so one
-          failure can take down both."""
+          failure can take down both.
+
+        live=True carries the change out in the real network too, where snapshot_restore does
+        not undo it; the answer still describes the model. Refused, changing neither:
+        {"error": "real_network_refused", "reason"} if the real network cannot do it, such as
+        a channel that is in use there, and {"error": "no_real_network"} if the server has none."""
+        check_live(live)
         model = snapshots.current()
         _check_service(model, service_id)
         _check("IP link", ip_path, {link.id for link in model.list_ip_links()})
         _check("which", [which], ("working", "protection"))
-        if which == "working":
+        key = f"{which}_path"
+        if live:
+            op = RerouteService(service_id=service_id, ip_path=tuple(ip_path), which=which)
+            _apply_op(model.clone(), op)  # raises if the links do not connect, as without live
+            change(model, op, live)
+        elif which == "working":
             model.set_service_working_path(service_id, tuple(ip_path))
-            key = "working_path"
         else:
             model.set_service_protection_path(service_id, tuple(ip_path))
-            key = "protection_path"
         svc = model.get_service(service_id)
         warnings = (_reroute_overload_warnings(model, svc, ip_path, which)
                     + _lost_disjointness_warnings(model, svc))
@@ -1080,7 +1110,8 @@ def build_app(*, model: NetworkModel | None = None,
         return validation_report_dict(report)
 
     @tool
-    def provision_lightpath(lightpath: dict, ip_link: dict | None = None) -> dict:
+    def provision_lightpath(lightpath: dict, ip_link: dict | None = None,
+                            live: bool = False) -> dict:
         """Light a new lightpath and optionally bring up an IP link on it.
 
         lightpath: {"id", "oms_sequence": [OMS ids in order], "mode_id",
@@ -1099,7 +1130,13 @@ def build_app(*, model: NetworkModel | None = None,
         The new lightpath itself may be infeasible: its link then has capacity 0. That
         is reported in `mode_feasible` and `warnings`, not refused.
 
+        live=True carries the change out in the real network too, where snapshot_restore does
+        not undo it; the answer still describes the model. Refused, changing neither:
+        {"error": "real_network_refused", "reason"} if the real network cannot do it, such as
+        a channel that is in use there, and {"error": "no_real_network"} if the server has none.
+
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
+        check_live(live)
         model = snapshots.current()
         oms_sequence = tuple(lightpath["oms_sequence"])
         center_freq_hz = lightpath["center_freq_hz"]
@@ -1118,13 +1155,13 @@ def build_app(*, model: NetworkModel | None = None,
             own_ip_links=frozenset({op.ip_link.id}) if op.ip_link else frozenset())
         if rejection is not None:
             return rejection
-        _apply_op(model, op)
+        change(model, op, live)
         return {"lightpath_id": op.lightpath.id,
                 "ip_link_id": op.ip_link.id if op.ip_link else None,
                 **_recompute_and_report_qot(model, results, op.lightpath.id)}
 
     @tool
-    def teardown_lightpath(lightpath_id: str) -> dict:
+    def teardown_lightpath(lightpath_id: str, live: bool = False) -> dict:
         """Tear down a lightpath and every IP link on it.
 
         `affected_services` lists the services routed over it just before, as
@@ -1137,7 +1174,13 @@ def build_app(*, model: NetworkModel | None = None,
         link with the traffic that moves there. `violations` lists what the change would
         cause, `pre_existing` the problems from before it, which never refuse.
 
+        live=True carries the change out in the real network too, where snapshot_restore does
+        not undo it; the answer still describes the model. Refused, changing neither:
+        {"error": "real_network_refused", "reason"} if the real network cannot do it, such as
+        a channel that is in use there, and {"error": "no_real_network"} if the server has none.
+
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
+        check_live(live)
         model = snapshots.current()
         try:
             ip_link_ids = frozenset(model.ip_links_for_lightpath(lightpath_id))
@@ -1159,12 +1202,12 @@ def build_app(*, model: NetworkModel | None = None,
         if rejection is not None:
             rejection["affected_services"] = affected_services
             return rejection
-        _apply_op(model, op)
+        change(model, op, live)
         _recompute_if_possible(model, results)  # the neighbours lost an interferer
         return {"torn_down": lightpath_id, "affected_services": affected_services}
 
     @tool
-    def set_modulation_format(lightpath_id: str, mode_id: str) -> dict:
+    def set_modulation_format(lightpath_id: str, mode_id: str, live: bool = False) -> dict:
         """Change a lightpath's transceiver mode. The capacity of its IP link follows
         the mode, and is 0 if the signal is too weak for it.
 
@@ -1179,7 +1222,13 @@ def build_app(*, model: NetworkModel | None = None,
         `violations` lists what the change would cause, `pre_existing` the problems
         from before it, which never refuse.
 
+        live=True carries the change out in the real network too, where snapshot_restore does
+        not undo it; the answer still describes the model. Refused, changing neither:
+        {"error": "real_network_refused", "reason"} if the real network cannot do it, such as
+        a channel that is in use there, and {"error": "no_real_network"} if the server has none.
+
         Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
+        check_live(live)
         model = snapshots.current()
         op = SetModulationFormat(lightpath_id=lightpath_id, mode_id=mode_id)
         try:
@@ -1190,7 +1239,7 @@ def build_app(*, model: NetworkModel | None = None,
             model, op, results, lightpath_id=lightpath_id, own_ip_links=own_ip_links)
         if rejection is not None:
             return rejection
-        _apply_op(model, op)
+        change(model, op, live)
         return {"lightpath_id": lightpath_id, "mode_id": mode_id,
                 **_recompute_and_report_qot(model, results, lightpath_id)}
 
@@ -1212,6 +1261,10 @@ def build_app(*, model: NetworkModel | None = None,
         - 'committed'
         - 'committed_with_failures': some steps failed (in `failures`); call reconcile
 
+        If the server has a real network, a confirmed plan is carried out there too, each
+        step there first; snapshot_restore does not undo that. A step that either network
+        refuses is in neither and is listed in `failures`.
+
         `intended_snapshot_id`, after a live commit, is the argument for reconcile.
         baseline="standing" lists problems from before the plan under `pre_existing`
         and does not fail on them."""
@@ -1225,7 +1278,7 @@ def build_app(*, model: NetworkModel | None = None,
                 intended_snapshot_id=None, validation=None,
                 diff={"error": _plan_error_message(exc)}))
         result = _commit_plan(
-            snapshots, parsed, store_results=results,
+            snapshots, parsed, store_results=results, actuator=actuator,
             dry_run=dry_run, confirm=confirm, basis=basis, level=level,
             dropped_tolerance_gbps=dropped_tolerance_gbps, baseline=baseline)
         return commit_result_dict(result)
@@ -1277,7 +1330,8 @@ def build_app(*, model: NetworkModel | None = None,
     @tool
     def measure_lightpaths(lightpath_ids: list[str] | None = None) -> list[dict] | dict:
         """Measure signals in the real network. All other tools compute on the model, which
-        holds what the records say; the real network may differ from it.
+        holds what the records say; the real network may differ from it. commit_plan, and
+        the tools with a `live` argument, can change both.
 
         lightpath_ids: which lightpaths, in this order; without it, all of them.
 
