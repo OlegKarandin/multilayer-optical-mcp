@@ -58,6 +58,9 @@ from multilayer_optical_network.model.plan import (
     service_oms_sequence as _service_oms_sequence,
 )
 from multilayer_optical_network.model.qot_results import HarvestCache, QoTResultStore
+from multilayer_optical_network.model.real_network import (
+    RealNetwork, UnknownName, load_real_network, sync_failures as _sync_failures,
+)
 from multilayer_optical_network.model.restoration import compute_restoration as _compute_restoration
 from multilayer_optical_network.model.route_service import route_service as _route_service
 from multilayer_optical_network.model.snapshots import SnapshotStore
@@ -444,8 +447,16 @@ _INSTRUCTIONS = (
 
 def build_app(*, model: NetworkModel | None = None,
               snapshots: SnapshotStore | None = None,
-              results: QoTResultStore | None = None) -> MCPServer:
-    """Build the server. `app._snapshots` exposes the snapshot store to the tests."""
+              results: QoTResultStore | None = None,
+              real: RealNetwork | None = None,
+              real_controls: bool = False) -> MCPServer:
+    """Build the server. `app._snapshots` and `app._real` are there for the tests.
+
+    `real` adds the tools that read the real network, `real_controls` those that break and
+    mend it. Only these tools may use `real`: it is never put into `snapshots` or `results`,
+    where other tools would find it."""
+    if real_controls and real is None:
+        raise ValueError("real_controls needs a real network")
     app = MCPServer("multilayer-optical-mcp", instructions=_INSTRUCTIONS)
     modes = default_modes()
     if snapshots is None:
@@ -454,6 +465,7 @@ def build_app(*, model: NetworkModel | None = None,
     if results is None:
         results = QoTResultStore(max_results=512, ttl_seconds=600)
     app._snapshots = snapshots  # type: ignore[attr-defined]
+    app._real = real  # type: ignore[attr-defined]
     # One cache for the whole server: the solvers probe the same paths again and
     # again, within and across calls. It never needs invalidating, because its key
     # covers everything that determines the result.
@@ -473,6 +485,9 @@ def build_app(*, model: NetworkModel | None = None,
                     return fn(*args, **kwargs)
                 except _BadInput as exc:
                     return exc.record
+                except UnknownName as exc:  # from the real network
+                    return {"error": "unknown_name", "kind": exc.kind,
+                            "names": list(exc.names)}
         return app.tool()(run_alone)
 
     @tool
@@ -1256,12 +1271,57 @@ def build_app(*, model: NetworkModel | None = None,
         control plane failed to actuate); in_sync=True when reality matches."""
         return drift_report_dict(_reconcile(snapshots, intended_snapshot_id))
 
+    if real is None:
+        return app
+
+    @tool
+    def measure_lightpaths(lightpath_ids: list[str] | None = None) -> list[dict] | dict:
+        """Measure signals in the real network. All other tools compute on the model, which
+        holds what the records say; the real network may differ from it.
+
+        lightpath_ids: which lightpaths, in this order; without it, all of them.
+
+        Returns per lightpath `lightpath_id`, its `mode_id`, `gsnr_db` (signal quality at the
+        receiver in dB; null without light) and `working` (false: cut, or too weak for the
+        mode). Both are null if there is no result. Read-only."""
+        return [asdict(m) for m in real.measure(lightpath_ids)]
+
+    @tool
+    def get_real_status() -> dict:
+        """What is visibly down in the real network. Read-only.
+
+        Returns `failed_assets`; `down_lightpaths` (cut, or the signal too weak for the
+        mode); `unread_lightpaths` (no result, so they may be up or down, but `routing`
+        counts them as up); and `routing`, which has the fields of simulate_ip_routing, for
+        the traffic in the real network."""
+        status = real.status()
+        return {"failed_assets": list(status.failed_assets),
+                "down_lightpaths": list(status.down_lightpaths),
+                "unread_lightpaths": list(status.unread_lightpaths),
+                "routing": ip_routing_result_dict(status.routing)}
+
+    @tool
+    def sync_failures() -> dict:
+        """Make the failed assets of the model those of the real network, as listed by
+        get_real_status, so that routing and what-ifs avoid them.
+
+        Returns `added` and `cleared` (failures the model got and lost) and `skipped`
+        (failed in the real network, but the model has no such asset). Nothing else is
+        passed on: a weak signal does not change the model.
+
+        Changes the current network: call snapshot_create first, and snapshot_restore to undo."""
+        done = _sync_failures(snapshots.current(), real, store=results)
+        return {"added": list(done.added), "cleared": list(done.cleared),
+                "skipped": list(done.skipped)}
+
     return app
 
 
 def main() -> None:
     """Run the server over stdio. --topology loads a topology file, --state adds an
-    operating state built offline on top of it; with neither, the network is empty."""
+    operating state built offline on top of it; with neither, the network is empty.
+    --real adds a real network, which starts as a copy of that one plus the differences in
+    its file."""
     parser = argparse.ArgumentParser(prog="multilayer-optical-mcp")
     parser.add_argument(
         "--topology", type=str, default=None,
@@ -1272,12 +1332,28 @@ def main() -> None:
         help="Path to an operating-state file (requires --topology); adds the "
              "lightpaths, IP links and services a prior build produced",
     )
+    parser.add_argument(
+        "--real", type=str, default=None,
+        help="Path to a JSON file (requires --topology); adds a real network next to the "
+             "model, and tools to measure it. The file holds what is different there: "
+             '{"extra_loss_db": {"<fiber>": dB}, "failed_assets": ["<asset>"], '
+             '"design_margin_db": dB}. Every key may be left out',
+    )
+    parser.add_argument(
+        "--real-controls", action="store_true",
+        help="Add the tools that break and mend the real network (requires --real); not "
+             "for a client that has to find out what is wrong",
+    )
     args = parser.parse_args()
     if args.state and not args.topology:
         parser.error("--state requires --topology: the state file is a delta on "
                      "top of a topology, and is meaningless without one")
+    if args.real and not args.topology:
+        parser.error("--real requires --topology: the file is a delta on top of a network")
+    if args.real_controls and not args.real:
+        parser.error("--real-controls requires --real: without it there is nothing to control")
 
-    model = None
+    model = real = None
     if args.topology:
         files = [args.topology] + ([args.state] if args.state else [])
         for path in files:
@@ -1298,4 +1374,9 @@ def main() -> None:
         except (LookupError, ValueError, TypeError, AttributeError) as exc:
             parser.error(f"{' or '.join(files)} does not have the expected content: "
                          f"{type(exc).__name__}: {exc}")
-    build_app(model=model).run()
+    if args.real:
+        try:
+            real = load_real_network(model, args.real)
+        except (OSError, StateFileError) as exc:  # StateFileError: names the file
+            parser.error(f"cannot use {args.real}: {exc}")
+    build_app(model=model, real=real, real_controls=args.real_controls).run()

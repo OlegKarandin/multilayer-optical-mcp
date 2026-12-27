@@ -12,6 +12,7 @@ from multilayer_optical_network.model.assets import (
     OMS, ROADM, SRLG, Amplifier, Fiber, FiberType, Lightpath,
 )
 from multilayer_optical_network.model.ip_assets import IPLink, Router, Service
+from multilayer_optical_network.model.real_network import RealNetwork
 from multilayer_optical_network.testing import add_bidir_span
 
 LOWEST_MODE = "300G@4.8dB"
@@ -77,6 +78,13 @@ def lit_triangle_app(triangle_app):
     light(triangle_app, "lpAC", oms=("omsAC",), ends=("rA", "rC"))
     light(triangle_app, "lpCB", oms=("omsCB",), ends=("rC", "rB"))
     return triangle_app
+
+
+@pytest.fixture
+def real_app(lit_triangle_app):
+    """lit_triangle_app with a real network that is equal so far, and its controls."""
+    model = current(lit_triangle_app)
+    return build_app(model=model, real=RealNetwork(model), real_controls=True)
 
 
 @pytest.fixture
