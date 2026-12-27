@@ -14,6 +14,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from multilayer_optical_mcp.server import build_app
+from multilayer_optical_network.gnpy_adapter.synthesize import clear_network_cache
 from multilayer_optical_network.model.assets import SRLG
 from multilayer_optical_network.model.ip_assets import Service
 from multilayer_optical_network.model.real_network import RealNetwork
@@ -175,12 +176,26 @@ def test_a_refusal_does_not_name_the_fibre(live):
 
 
 def test_the_log_does_not_name_an_element(caplog, capfd):
-    """GNPy warns by name about an amplifier that cannot make up for a loss. It does so once
-    per network it has not seen, so this loss is used in no other test."""
+    """GNPy warns by name about an amplifier that cannot make up for a loss."""
     app, _ = prepared_app({"f_omsAB": 28.3})
     call_tool(app, "measure_lightpaths")
     written = caplog.text + "".join(capfd.readouterr())
     assert not [name for name in NAMES_THE_SPAN if name in written]
+
+
+def test_a_guess_of_the_hidden_loss_leaves_the_same_log_as_any_other(caplog):
+    """GNPy writes to the log for a network it builds, and nothing for one it finds built. So
+    a what-if must not find what was built for the real network: silence would confirm the
+    guess."""
+    clear_network_cache()
+    app, ids = prepared_app({"f_omsAB": 3.0})
+    logs = {}
+    for name in ("AB", "AC", "CB"):
+        caplog.clear()
+        call_tool(app, "inject_degradation", asset_id=f"f_oms{name}", loss_delta=3.0)
+        logs[name] = caplog.text.replace(f"oms{name}", "oms")
+        call_tool(app, "snapshot_restore", snapshot_id=ids["<saved>"])
+    assert logs["AB"] and logs["AB"] == logs["AC"] == logs["CB"]
 
 
 def test_a_running_server_writes_nothing_that_names_an_element(tmp_path):

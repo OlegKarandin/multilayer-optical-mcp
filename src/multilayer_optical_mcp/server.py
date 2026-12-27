@@ -1379,7 +1379,8 @@ def build_app(*, model: NetworkModel | None = None,
 
         extra_loss_db: {fiber id: dB}. Each value is the total extra loss of that fiber, not
         a change, so repeating a call does nothing more; 0 takes the loss away; other fibers
-        keep theirs. From 0 to 40 dB; for a break use real_fail.
+        keep theirs. It also replaces the extra loss that the model's records already hold
+        for the fiber, so to add to that, give the sum. From 0 to 40 dB; for a break use real_fail.
 
         Returns {"set": {fiber id: dB}}. Refused, changing nothing, if one entry is wrong:
         {"error": "bad_value", "names": [fiber ids], "detail"} for a value out of range."""
