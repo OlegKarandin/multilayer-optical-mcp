@@ -3,7 +3,7 @@
 _Each term once, alphabetical: what is specific to the server, or needed to read its tools. Network terms
 (lightpath, OMS, GSNR, margin, SRLG, exposure, disjointness, grooming ...) are in the
 [simulator's CONCEPTS.md](https://github.com/OlegKarandin/multilayer-optical-network/blob/master/notes/CONCEPTS.md).
-Examples use the `german_17` network of the pinned simulator v0.3.0: 23 lightpaths, 88 services, 26 of them
+Examples use the `german_17` network of the pinned simulator v0.4.0: 23 lightpaths, 88 services, 26 of them
 protected (measured 2026-12-16)._
 
 ## Avoid
@@ -56,6 +56,13 @@ you can ask about channels that do not exist.
 **Example:** `{"ops": [{"op": "set_modulation_format", "lightpath_id": "lp-cand-d0009-0", "mode_id": "300G@4.8dB"}]}`.
 **Where:** argument `plan` of `validate_plan` and `commit_plan`; `plan_from_dict` in the simulator's `model/plan.py`.
 
+## Real network and live change
+**What it is:** with `--real`, a sealed second network next to the model. Tools measure it, but no answer says where it
+differs. A live change (`live=true`, or a confirmed `commit_plan`) is carried out in both networks, or in neither.
+**Example:** after `real_set_extra_loss({"f_omsAB": 3.0})` in the tests, `measure_lightpaths` reads lpAB lower, while
+`get_lightpaths` answers exactly as before.
+**Where:** the end of `build_app` in `server.py`; the simulator's `model/real_network.py`.
+
 ## Result id
 **What it is:** a ticket for the detailed result of a signal-quality call, kept for 10 minutes (512 at most).
 **Example:** `compute_qot` returns a `result_id`; `get_qot_breakdown(result_id)` lists what each amplifier and fibre
@@ -64,7 +71,7 @@ contributed and names the limiting one, here `amp_0_1_0`.
 
 ## Simulator pin
 **What it is:** the exact simulator version the server installs, written as a git tag.
-**Example:** `multilayer-optical-network @ git+...@v0.3.0`.
+**Example:** `multilayer-optical-network @ git+...@v0.4.0`.
 **Where:** `pyproject.toml`.
 
 ## Snapshot id
