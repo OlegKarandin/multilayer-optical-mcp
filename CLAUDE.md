@@ -59,14 +59,24 @@ typed result.
 - **Every tool's docstring is its documentation.** MCP clients show it to
   the model, so argument meanings, units and the return shape belong there.
 
+## The real network (`--real`)
+
+- **Only these tools may use `real`:** `measure_lightpaths`, `get_real_status`, `sync_failures`, the `real_...`
+  controls, a confirmed `commit_plan`, and the four single-change tools with `live=True`. Everything else sees the model.
+- **Never put it, or anything computed on it, into `snapshots` or `results`:** other tools would hand it out.
+- **No answer, error or log line may name where a hidden loss is,** nor the element that limits a real signal.
+- **A new tool needs a row in `tests/test_server_no_leak.py`,** which compares its answer with and without a hidden loss.
+
 ## Layout
 
 ```
-src/multilayer_optical_mcp/server.py   build_app(model=..., snapshots=..., results=...) -> MCPServer,
+src/multilayer_optical_mcp/server.py   build_app(model=..., snapshots=..., results=..., real=...,
+                                       real_controls=...) -> MCPServer,
                                        all @tool definitions (one call runs at a time), main()
 tests/conftest.py                      call_tool(app, name, **kwargs): invoke a tool without a transport;
                                        shared test networks
 tests/test_server_*.py                 one file per tool group
+tests/test_server_no_leak.py           a hidden loss must not show in any answer of the model
 tests/e2e/test_flood_scenario.py       the risk-group scenario through call_tool on a real GNPy network
 ```
 
@@ -75,7 +85,7 @@ server. Don't create caches per call: the solvers probe the same paths
 repeatedly within and across calls, and the cache key already covers
 everything that determines the result.
 
-Running it: `multilayer-optical-mcp --topology <topology.json> [--state <state.json>]`.
+Running it: `multilayer-optical-mcp --topology <topology.json> [--state <state.json>] [--real <real.json> [--real-controls]]`.
 `--topology` alone loads the topology; `--state` (which requires it) adds an
 operating state built offline by the simulator's
 `multilayer-optical-network-build`. The server never builds one itself.

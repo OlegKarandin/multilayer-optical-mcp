@@ -3,7 +3,7 @@
 [![CI](https://github.com/OlegKarandin/multilayer-optical-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/OlegKarandin/multilayer-optical-mcp/actions/workflows/ci.yml)
 
 An MCP server that exposes multi-layer (IP-over-optical) network analysis as 43
-typed tools: physical-layer quality of transmission via GNPy, routing and
+typed tools (46 or 49 with a real network, see below): physical-layer quality of transmission via GNPy, routing and
 spectrum assignment, shared-risk groups, what-if analysis, and gated plan
 validate/commit. An agent, or a human through any MCP client, can ask what-if
 questions, route lightpaths, audit disjointness against risks that did not exist
@@ -49,6 +49,19 @@ Tools marked * change the current state.
 | **What-if** | `whatif_margin_threshold_sweep`, `whatif_max_feasible_mode`, `inject_degradation`*, `inject_failure`*, `whatif_sensitivity` |
 | **Validate and commit** | `validate_plan`, `provision_lightpath`*, `teardown_lightpath`*, `set_modulation_format`*, `commit_plan`*, `reconcile` |
 
+With `--real` the server also holds a *real network*: a sealed second network that starts as a copy of the
+model and can differ from it by hidden loss, failures and its design margin. It can be measured and changed, but no
+answer says where a hidden loss is.
+
+| Group | Tools |
+|---|---|
+| **Real network** (`--real`) | `measure_lightpaths`, `get_real_status`, `sync_failures`* |
+| **Test controls** (`--real-controls`) | `real_set_extra_loss`, `real_fail`, `real_repair` (these change the real network) |
+
+A confirmed `commit_plan` goes to both networks. `provision_lightpath`, `teardown_lightpath`,
+`set_modulation_format` and `reroute_service` change only the model unless called with `live=true`. All other tools
+work on the model. `snapshot_restore` never undoes anything in the real network.
+
 Two primitives are the reason this exists, since they are usually hand-rolled:
 
 - **Dynamic risk groups.** `define_risk_group` takes a runtime asset list (say,
@@ -66,8 +79,18 @@ Every tool's arguments and return shape are documented in its docstring in
 
 ```bash
 pip install .            # pulls multilayer-optical-network (pinned tag) and GNPy
-multilayer-optical-mcp --topology <topology.json> [--state <state.json>]
+multilayer-optical-mcp --topology <topology.json> [--state <state.json>] [--real <real.json> [--real-controls]]
 ```
+
+`--real` names a JSON file with what is different in the real network; every key may be left out, and `{}` is valid:
+
+```json
+{"extra_loss_db": {"<fiber id>": 3.0}, "failed_assets": ["<asset id>"], "design_margin_db": 0.5}
+```
+
+A value in `extra_loss_db` (0 to 40 dB) replaces any extra loss the records already hold for that fiber; to add to it, give the sum. `real_set_extra_loss` works the same way.
+
+A client that has to find a fault itself must not get `--real-controls`, and must not be able to read this file.
 
 The simulator ships a reference network to start with: `german_17.json` and a
 prebuilt operating state `german_17_state.json`. Print where they were installed:
